@@ -4,6 +4,7 @@ import com.example.dto.admin.response.page.PageResponse;
 import com.example.dto.guest.response.image.GuestProductImageResponse;
 import com.example.dto.guest.response.product.GuestProductResponseFull;
 import com.example.dto.guest.response.variant.GuestVariantResponseFull;
+import com.example.dto.manager.response.sales.ManagerSaleTemplateResponse;
 import com.example.entity.Product;
 import com.example.mapper.guest.GuestProductImageMapper;
 import com.example.mapper.guest.GuestProductMapper;
@@ -13,18 +14,25 @@ import com.example.repository.ProductImageRepository;
 import com.example.repository.ProductRepository;
 import com.example.repository.VariantImageRepository;
 import com.example.repository.VariantRepository;
+import com.example.service.manager.sale.ManagerSaleTemplateService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 @Service
 public class GuestProductRestFullService {
     @Autowired
     private ProductRepository productRepository;
+
+    @Autowired
+    private ManagerSaleTemplateService saleTemplateService;
 
     @Autowired
     private VariantRepository variantRepository;
@@ -168,5 +176,63 @@ public class GuestProductRestFullService {
                                 })
                 )
                 .collectList();
+    }
+
+
+    // ── Wholesaler ────────────────────────────────────────────────────
+
+    public Mono<GuestProductResponseFull> getProductByIdFull(Long id, boolean wholesale) {
+        if (!wholesale) return getProductByIdFull(id);
+        return productRepository.findById(id).flatMap(this::toWholesaleResponse);
+    }
+
+    public Mono<PageResponse<GuestProductResponseFull>> getWholesaleProductsFull(Pageable pageable) {
+        return productRepository.countWholesaleVisible().flatMap(total ->
+                productRepository.findWholesaleVisible(pageable.getPageSize(), pageable.getOffset())
+                        .flatMapSequential(this::toWholesaleResponse)
+                        .collectList()
+                        .map(list -> PageResponse.of(list, pageable.getPageNumber(), pageable.getPageSize(), total))
+        );
+    }
+
+    private Mono<GuestProductResponseFull> toWholesaleResponse(Product product) {
+        return Mono.zip(
+                resolveImages(product.getId()),
+                resolveVariants(product.getId()),
+                resolveSaleTemplates(product.getId())
+        ).map(t -> {
+            List<GuestVariantResponseFull> variants = t.getT2();
+
+            Map<Long, Integer> stockByVariant = variants.stream()
+                    .collect(Collectors.toMap(
+                            GuestVariantResponseFull::getId,
+                            GuestVariantResponseFull::getStock,
+                            (a, b) -> a));
+
+            List<ManagerSaleTemplateResponse> available = t.getT3().stream()
+                    .filter(tpl -> isAvailable(tpl, stockByVariant))
+                    .toList();
+
+            GuestProductResponseFull r = productMapper.toResponseFull(product);
+            r.setImages(t.getT1());
+            r.setVariants(variants);
+            r.setSaleTemplates(available.isEmpty() ? null : available);
+            return r;
+        });
+    }
+
+    /** Disponible si cada tono de la plantilla tiene stock >= la cantidad que pide */
+    private boolean isAvailable(ManagerSaleTemplateResponse tpl, Map<Long, Integer> stockByVariant) {
+        if (tpl.getItems() == null || tpl.getItems().isEmpty()) return false;
+        return tpl.getItems().stream().allMatch(item ->
+                stockByVariant.getOrDefault(item.getVariantId(), 0) >= item.getQuantity());
+    }
+
+    private Mono<List<ManagerSaleTemplateResponse>> resolveSaleTemplates(Long productId) {
+        return saleTemplateService.getByProductId(productId)   // ajusta al método real
+                .filter(t -> Boolean.TRUE.equals(t.getActive()))
+                .sort(Comparator.comparing(ManagerSaleTemplateResponse::getTotalUnits))
+                .collectList()
+                .onErrorReturn(List.of());
     }
 }

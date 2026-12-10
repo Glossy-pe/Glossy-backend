@@ -12,29 +12,33 @@ import org.springframework.web.bind.annotation.*;
 
 import reactor.core.publisher.Mono;
 
-
 @RestController
 @RequestMapping("/guest/products")
 @RequiredArgsConstructor
 public class GuestProductController {
-    
-    @Autowired
-    private GuestProductRestFullService guestProductRestFullService;
 
+    private final GuestProductRestFullService guestProductRestFullService;
 
     @GetMapping("/full")
     public Mono<PageResponse<GuestProductResponseFull>> getAllProductsFull(
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "10") int size,
             @RequestParam(required = false) Long categoryId,
-            @RequestParam(required = false) String sort) {
+            @RequestParam(required = false) String sort,
+            @RequestParam(defaultValue = "retail") String audience) {
+
+        if (isWholesale(audience)) {
+            return guestProductRestFullService.getWholesaleProductsFull(PageRequest.of(page, size));
+        }
         return guestProductRestFullService.getAllProductsFull(
                 PageRequest.of(page, size), categoryId, sort);
     }
 
     @GetMapping("/{id}")
-    public Mono<GuestProductResponseFull> getById(@PathVariable Long id) {
-        return guestProductRestFullService.getProductByIdFull(id);
+    public Mono<GuestProductResponseFull> getById(
+            @PathVariable Long id,
+            @RequestParam(defaultValue = "retail") String audience) {
+        return guestProductRestFullService.getProductByIdFull(id, isWholesale(audience));
     }
 
     @GetMapping("/search")
@@ -44,4 +48,7 @@ public class GuestProductController {
         return guestProductRestFullService.searchProductsFull(q, categoryId);
     }
 
+    private static boolean isWholesale(String audience) {
+        return "wholesale".equalsIgnoreCase(audience);
+    }
 }

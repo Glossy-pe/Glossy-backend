@@ -286,4 +286,40 @@ public interface ProductRepository extends ReactiveCrudRepository<Product, Long>
 
     Flux<Product> findByNameContainingIgnoreCaseOrderByNameAsc(String name);
     Flux<Product> findByNameContainingIgnoreCaseAndCategoryIdOrderByNameAsc(String name, Long categoryId);
+
+    // ── Wholesaler: visibles + con al menos 1 plantilla de venta activa ──
+
+    @Query("""
+        SELECT p.* FROM product p
+        WHERE p.active = true
+        AND EXISTS (
+            SELECT 1 FROM sale_template st
+            WHERE st.product_id = p.id AND st.active = true
+            AND NOT EXISTS (
+                SELECT 1 FROM sale_template_item sti
+                LEFT JOIN product_variant pv ON pv.id = sti.variant_id
+                WHERE sti.template_id = st.id
+                AND (pv.id IS NULL OR pv.deleted = true OR pv.stock < sti.quantity)
+            )
+        )
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT :limit OFFSET :offset
+        """)
+    Flux<Product> findWholesaleVisible(int limit, long offset);
+
+    @Query("""
+        SELECT COUNT(*) FROM product p
+        WHERE p.active = true
+        AND EXISTS (
+            SELECT 1 FROM sale_template st
+            WHERE st.product_id = p.id AND st.active = true
+            AND NOT EXISTS (
+                SELECT 1 FROM sale_template_item sti
+                LEFT JOIN product_variant pv ON pv.id = sti.variant_id
+                WHERE sti.template_id = st.id
+                AND (pv.id IS NULL OR pv.deleted = true OR pv.stock < sti.quantity)
+            )
+        )
+        """)
+    Mono<Long> countWholesaleVisible();
 }
