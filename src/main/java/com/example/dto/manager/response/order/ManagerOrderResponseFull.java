@@ -22,6 +22,10 @@ public class ManagerOrderResponseFull extends AuditableResponse {
 
     private String customerAddress;
 
+    private String size;
+    private String dni;
+    private String shipper;
+
     private String description;
 
     private String orderCode;

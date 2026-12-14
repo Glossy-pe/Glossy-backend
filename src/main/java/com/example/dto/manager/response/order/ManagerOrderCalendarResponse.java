@@ -15,6 +15,9 @@ public class ManagerOrderCalendarResponse {
     private Long id;
     private String orderCode;
     private String customerName;
+    private String size;
+    private String dni;
+    private String shipper;
     private Long orderStatusId;
     private LocalDateTime scheduledSendAt;
 }

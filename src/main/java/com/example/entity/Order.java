@@ -19,6 +19,12 @@ public class Order extends Auditable {
 
     private String customerName;
 
+    private String size;
+
+    private String dni;
+
+    private String shipper;
+
     private String customerAddress;
 
     private String description;

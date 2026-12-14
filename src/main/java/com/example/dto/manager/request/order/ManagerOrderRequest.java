@@ -14,6 +14,10 @@ public class ManagerOrderRequest {
 
     private String customerAddress;
 
+    private String size;
+    private String dni;
+    private String shipper;
+
     private String description;
 
     private LocalDateTime expiresAt;
