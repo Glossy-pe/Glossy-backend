@@ -33,8 +33,6 @@ public class GuestOrderResponseFull extends GuestAuditableResponse {
 
     private Boolean packed;
 
-    private Boolean separated;
-
     private Boolean paid;
 
     private BigDecimal costTotal;

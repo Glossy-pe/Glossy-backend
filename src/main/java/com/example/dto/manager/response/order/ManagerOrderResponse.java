@@ -12,7 +12,11 @@ import java.time.LocalDateTime;
 public class ManagerOrderResponse extends AuditableResponse {
     private Long id;
 
+    private Long customerId;
+
     private String customerName;
+
+    private String customerAlias;
 
     private String customerAddress;
 

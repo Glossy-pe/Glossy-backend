@@ -18,8 +18,6 @@ public class ManagerOrderItemResponseFull {
 
     private int quantity;
 
-    private Boolean isSeparated;
-
     private Boolean isPaid;
 
     private Boolean isPacked;

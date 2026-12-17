@@ -27,5 +27,7 @@ public class Product extends SoftDeletable {
 
     private Long categoryId;
 
+    private Long brandId;
+
 //    private String slug;
 }

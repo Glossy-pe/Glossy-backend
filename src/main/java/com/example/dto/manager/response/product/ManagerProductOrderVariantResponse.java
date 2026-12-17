@@ -11,6 +11,5 @@ public record ManagerProductOrderVariantResponse(
         String toneCode,
         BigDecimal unitPrice,
         BigDecimal amountPaid,
-        Boolean isSeparated,
         Boolean isPacked
 ) {}

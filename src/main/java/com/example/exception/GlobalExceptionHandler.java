@@ -35,4 +35,14 @@ public class GlobalExceptionHandler {
                 "message", ex.getMessage()
         );
     }
+
+    @ExceptionHandler(InsufficientStockException.class)
+    @ResponseStatus(HttpStatus.CONFLICT)
+    public Map<String, Object> handleInsufficientStock(InsufficientStockException ex) {
+        Map<String, Object> body = new HashMap<>();
+        body.put("error", "INSUFFICIENT_STOCK");
+        body.put("message", ex.getMessage());
+        body.put("items", ex.getItems());
+        return body;
+    }
 }

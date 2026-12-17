@@ -14,8 +14,9 @@ public interface OrderRepository extends ReactiveCrudRepository<Order, Long> {
 
     @Query("""
         SELECT o.* FROM orders o
-        WHERE (:name IS NULL OR LOWER(REPLACE(o.customer_name, ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
-                             OR LOWER(REPLACE(o.customer_address, ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
+        WHERE (:name IS NULL OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
         AND (:variantId IS NULL OR EXISTS (
             SELECT 1 FROM order_item oi
             WHERE oi.order_id = o.id AND oi.product_variant_id = :variantId
@@ -47,8 +48,9 @@ public interface OrderRepository extends ReactiveCrudRepository<Order, Long> {
 
     @Query("""
         SELECT COUNT(*) FROM orders o
-        WHERE (:name IS NULL OR LOWER(REPLACE(o.customer_name, ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
-                             OR LOWER(REPLACE(o.customer_address, ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
+        WHERE (:name IS NULL OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
         AND (:variantId IS NULL OR EXISTS (
             SELECT 1 FROM order_item oi
             WHERE oi.order_id = o.id AND oi.product_variant_id = :variantId
@@ -96,4 +98,26 @@ public interface OrderRepository extends ReactiveCrudRepository<Order, Long> {
     );
 
     Mono<Order> findByPublicToken(String publicToken);
+
+    Flux<Order> findByCustomerIdOrderByIdDesc(Long customerId);
+
+    Mono<Long> countByCustomerId(Long customerId);
+
+    @Query("""
+        SELECT o.* FROM orders o
+        WHERE (:excludeOrderId IS NULL OR o.id <> :excludeOrderId)
+          AND (:q IS NULL OR :q = ''
+               OR CAST(o.id AS TEXT) LIKE CONCAT('%', :q, '%')
+               OR LOWER(COALESCE(o.order_code, '')) LIKE LOWER(CONCAT('%', :q, '%'))
+               OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
+               OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
+               OR LOWER(REPLACE(COALESCE(o.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%')))
+        ORDER BY o.id DESC
+        LIMIT :limit
+    """)
+    Flux<Order> searchOrders(
+            @Param("q") String q,
+            @Param("excludeOrderId") Long excludeOrderId,
+            @Param("limit") int limit
+    );
 }

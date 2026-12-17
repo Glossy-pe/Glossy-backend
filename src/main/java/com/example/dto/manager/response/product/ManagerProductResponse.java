@@ -21,5 +21,7 @@ public class ManagerProductResponse {
 
     private Long categoryId;
 
+    private Long brandId;
+
 //    private String slug;
 }

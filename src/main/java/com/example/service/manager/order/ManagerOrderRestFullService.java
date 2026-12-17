@@ -76,6 +76,16 @@ public class ManagerOrderRestFullService {
                 );
     }
 
+    public Mono<List<ManagerOrderResponseFull>> getOrdersByCustomerIdFull(Long customerId) {
+        return orderRepository.findByCustomerIdOrderByIdDesc(customerId)
+                .flatMapSequential(order ->
+                        orderItemRepository.findStructuredByOrderId(order.getId())
+                                .collectList()
+                                .flatMap(items -> buildOrderResponse(order, items))
+                )
+                .collectList();
+    }
+
     private Mono<ManagerOrderResponseFull> buildOrderResponse(
             Order order, List<ManagerOrderItemResponseStructured> items
     ) {

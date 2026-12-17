@@ -9,6 +9,7 @@ import com.example.mapper.manager.ManagerProductImageMapper;
 import com.example.mapper.manager.ManagerProductMapper;
 import com.example.mapper.manager.ManagerVariantImageMapper;
 import com.example.mapper.manager.ManagerVariantMapper;
+import com.example.repository.BrandRepository;
 import com.example.repository.ProductImageRepository;
 import com.example.repository.ProductRepository;
 import com.example.repository.VariantImageRepository;
@@ -28,6 +29,9 @@ public class ManagerProductRestFullService {
 
     @Autowired
     private ProductRepository productRepository;
+
+    @Autowired
+    private BrandRepository brandRepository;
 
     @Autowired
     private VariantRepository variantRepository;
@@ -113,23 +117,37 @@ public class ManagerProductRestFullService {
             };
         }
     }
-    public Flux<ManagerProductResponseFull> searchProductsFull(String query, Long categoryId) {
-        if (query == null || query.trim().isEmpty()) return Flux.empty();
-        String q = query.trim();
+    public Flux<ManagerProductResponseFull> searchProductsFull(String query, Long categoryId, Long brandId) {
+        String q = query != null ? query.trim() : "";
+        if (q.isEmpty()) {
+            return getRecentOrderedProductsFull(brandId, 8);
+        }
 
-        Flux<Product> found = (categoryId != null)
-                ? productRepository.findByNameContainingIgnoreCaseAndCategoryIdOrderByNameAsc(q, categoryId)
-                : productRepository.findByNameContainingIgnoreCaseOrderByNameAsc(q);
+        return productRepository.searchByProductOrVariant(q, categoryId, brandId, 20)
+                .flatMapSequential(this::enrichProductFull);
+    }
 
-        return found.take(20)
-                .flatMapSequential(product ->
-                        Mono.zip(resolveImages(product.getId()), resolveVariants(product.getId()))
-                                .map(tuple -> {
-                                    ManagerProductResponseFull r = productMapper.toResponseFull(product);
-                                    r.setImages(tuple.getT1());
-                                    r.setVariants(tuple.getT2());
-                                    return r;
-                                }));
+    public Flux<ManagerProductResponseFull> getRecentOrderedProductsFull(Long brandId, int limit) {
+        int safeLimit = Math.min(Math.max(limit, 1), 20);
+        return productRepository.findRecentlyOrderedProducts(brandId, safeLimit)
+                .flatMapSequential(this::enrichProductFull);
+    }
+
+    private Mono<ManagerProductResponseFull> enrichProductFull(Product product) {
+        Mono<String> brandNameMono = (product.getBrandId() == null)
+                ? Mono.just("Genérica")
+                : brandRepository.findById(product.getBrandId())
+                        .map(b -> b.getName() != null ? b.getName() : "Genérica")
+                        .defaultIfEmpty("Genérica");
+
+        return Mono.zip(resolveImages(product.getId()), resolveVariants(product.getId()), brandNameMono)
+                .map(tuple -> {
+                    ManagerProductResponseFull r = productMapper.toResponseFull(product);
+                    r.setImages(tuple.getT1());
+                    r.setVariants(tuple.getT2());
+                    r.setBrandName(tuple.getT3());
+                    return r;
+                });
     }
 
     // ── Helpers privados, reutilizados por los 3 métodos públicos ─────

@@ -10,7 +10,11 @@ import java.time.LocalDateTime;
 @Getter
 public class ManagerOrderRequest {
 
+    private Long customerId;
+
     private String customerName;
+
+    private String customerAlias;
 
     private String customerAddress;
 

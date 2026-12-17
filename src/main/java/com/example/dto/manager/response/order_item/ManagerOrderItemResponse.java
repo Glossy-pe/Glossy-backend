@@ -17,8 +17,6 @@ public class ManagerOrderItemResponse extends AuditableResponse {
 
     private int quantity;
 
-    private Boolean isSeparated;
-
     private Boolean isPaid;
 
     private Boolean isPacked;

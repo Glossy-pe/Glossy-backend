@@ -17,7 +17,11 @@ public class Order extends Auditable {
     @Id
     private Long id;
 
+    private Long customerId;
+
     private String customerName;
+
+    private String customerAlias;
 
     private String size;
 

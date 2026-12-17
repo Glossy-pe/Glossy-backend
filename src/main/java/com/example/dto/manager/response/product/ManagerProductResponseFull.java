@@ -27,6 +27,10 @@ public class ManagerProductResponseFull {
 
     private Long categoryId;
 
+    private Long brandId;
+
+    private String brandName;
+
 //    private String slug;
     private List<ManagerProductImageResponse> images;
 

@@ -2,7 +2,9 @@ package com.example.controller.Manager;
 
 import com.example.dto.admin.request.order_item.OrderItemRequest;
 import com.example.dto.admin.response.order_item.OrderItemResponse;
+import com.example.dto.manager.request.order_item.ManagerMoveOrderItemsRequest;
 import com.example.dto.manager.request.order_item.ManagerOrderItemRequest;
+import jakarta.validation.Valid;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseFull;
 import com.example.dto.manager.response.page.ManagerPageResponse;
@@ -51,6 +53,11 @@ public class ManagerOrderItemController {
             @RequestBody ManagerOrderItemRequest request
     ) {
         return managerOrderItemService.update(id, request);
+    }
+
+    @PatchMapping("/move")
+    public Flux<ManagerOrderItemResponse> moveItems(@Valid @RequestBody ManagerMoveOrderItemsRequest request) {
+        return managerOrderItemService.moveItems(request.getOrderItemIds(), request.getTargetOrderId());
     }
 
     @DeleteMapping("/{id}")

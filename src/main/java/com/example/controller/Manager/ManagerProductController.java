@@ -81,8 +81,16 @@ public class ManagerProductController {
 
     @GetMapping("/search")
     public Flux<ManagerProductResponseFull> search(
-            @RequestParam String q,
-            @RequestParam(required = false) Long categoryId) {
-        return managerProductRestFullService.searchProductsFull(q, categoryId);
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) Long categoryId,
+            @RequestParam(required = false) Long brandId) {
+        return managerProductRestFullService.searchProductsFull(q, categoryId, brandId);
+    }
+
+    @GetMapping("/recent-ordered")
+    public Flux<ManagerProductResponseFull> getRecentOrdered(
+            @RequestParam(required = false) Long brandId,
+            @RequestParam(defaultValue = "8") int limit) {
+        return managerProductRestFullService.getRecentOrderedProductsFull(brandId, limit);
     }
 }

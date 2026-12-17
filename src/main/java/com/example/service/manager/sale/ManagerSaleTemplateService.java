@@ -97,13 +97,22 @@ public class ManagerSaleTemplateService {
                         e -> bad("Ya existe una plantilla con ese nombre para este producto"));
     }
 
-    // ── "Eliminar" = desactivar (las ventas futuras la referenciarán) ──
+    // ── Desactivar ──
     @Transactional
     public Mono<Void> deactivate(Long id) {
         return templateRepository.findById(id)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("Template not found with id: " + id)))
                 .flatMap(t -> { t.setActive(false); return templateRepository.save(t); })
                 .then();
+    }
+
+    // ── Eliminar permanentemente ──
+    @Transactional
+    public Mono<Void> delete(Long id) {
+        return templateRepository.findById(id)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Template not found with id: " + id)))
+                .flatMap(t -> itemRepository.deleteAllByTemplate(t.getId())
+                        .then(templateRepository.deleteById(t.getId())));
     }
 
     // ── Helpers ───────────────────────────────────────────────────

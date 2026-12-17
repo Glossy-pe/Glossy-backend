@@ -33,7 +33,6 @@ public interface OrderItemRepository extends ReactiveCrudRepository<OrderItem, L
             oi.unit_price   AS defined_price,
             oi.quantity     AS quantity,
             oi.amount_paid  AS amount_paid,
-            oi.is_separated  AS is_separated,
             oi.is_packed  AS is_packed
         FROM order_item oi
         INNER JOIN product_variant pv ON oi.product_variant_id = pv.id
@@ -83,7 +82,7 @@ public interface OrderItemRepository extends ReactiveCrudRepository<OrderItem, L
     @Query("""
     SELECT oi.id AS order_item_id, oi.order_id, pv.id AS variant_id,
            pv.tone_name, pv.tone_code,
-           oi.unit_price, oi.amount_paid, oi.is_separated, oi.is_packed
+           oi.unit_price, oi.amount_paid, oi.is_packed
     FROM order_item oi
     INNER JOIN product_variant pv ON pv.id = oi.product_variant_id
     WHERE pv.product_id = :productId AND oi.order_id IN (:orderIds)

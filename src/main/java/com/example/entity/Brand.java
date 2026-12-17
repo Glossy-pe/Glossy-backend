@@ -10,7 +10,7 @@ import org.springframework.data.relational.core.mapping.Table;
 @Setter
 @NoArgsConstructor
 @Table("brand")
-public class Brand {
+public class Brand extends Auditable {
 
     @Id
     private Long id;

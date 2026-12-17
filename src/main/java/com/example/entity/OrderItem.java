@@ -25,8 +25,6 @@ public class OrderItem extends Auditable{
 
     private Boolean isPaid;
 
-    private Boolean isSeparated;
-
     private Boolean isPacked;
 
     private BigDecimal amountPaid;

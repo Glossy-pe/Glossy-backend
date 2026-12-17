@@ -23,4 +23,6 @@ public class OrderStatus {
     private String description;
 
     private String hexColor;
+
+    private Boolean reservesStock;
 }

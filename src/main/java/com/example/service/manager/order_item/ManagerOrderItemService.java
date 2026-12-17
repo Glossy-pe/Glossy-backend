@@ -1,8 +1,10 @@
 package com.example.service.manager.order_item;
 
+import com.example.dto.manager.request.order_item.ManagerOrderItemBatchRequest;
 import com.example.dto.manager.request.order_item.ManagerOrderItemRequest;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseFull;
+import com.example.dto.manager.response.order_item.ManagerOrderItemResponseStructured;
 import com.example.dto.manager.response.page.ManagerPageResponse;
 import com.example.dto.manager.response.product.ManagerProductOrderResponse;
 import com.example.dto.manager.response.product.ManagerProductOrderRow;
@@ -11,6 +13,8 @@ import com.example.entity.OrderItem;
 import com.example.exception.ResourceNotFoundException;
 import com.example.mapper.manager.ManagerOrderItemMapper;
 import com.example.repository.OrderItemRepository;
+import com.example.repository.OrderRepository;
+import com.example.repository.OrderStatusRepository;
 import com.example.repository.VariantRepository;
 import com.example.service.manager.variant.ManagerVariantService;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -30,6 +34,12 @@ public class ManagerOrderItemService {
 
     @Autowired
     private OrderItemRepository orderItemRepository;
+
+    @Autowired
+    private OrderRepository orderRepository;
+
+    @Autowired
+    private OrderStatusRepository orderStatusRepository;
 
     @Autowired
     private VariantRepository variantRepository;
@@ -73,10 +83,28 @@ public class ManagerOrderItemService {
                 .map(tuple -> ManagerPageResponse.of(tuple.getT1(), pageable.getPageNumber(), pageable.getPageSize(), tuple.getT2()));
     }
 
+    private Mono<Boolean> orderReservesStock(Long orderId) {
+        if (orderId == null) return Mono.just(true);
+        return orderRepository.findById(orderId)
+                .flatMap(order -> {
+                    if (order.getOrderStatusId() == null) return Mono.just(true);
+                    return orderStatusRepository.findById(order.getOrderStatusId())
+                            .map(status -> !Boolean.FALSE.equals(status.getReservesStock()))
+                            .defaultIfEmpty(true);
+                })
+                .defaultIfEmpty(true);
+    }
+
     @Transactional
     public Mono<ManagerOrderItemResponse> create(ManagerOrderItemRequest request) {
-        return managerVariantService.deductStock(request.getProductVariantId(), request.getQuantity())
-                .then(Mono.defer(() -> orderItemRepository.save(managerOrderItemMapper.toEntity(request))))
+        return orderReservesStock(request.getOrderId())
+                .flatMap(reserves -> {
+                    Mono<Void> stockStep = reserves
+                            ? managerVariantService.deductStock(request.getProductVariantId(), request.getQuantity())
+                            : Mono.empty();
+                    return stockStep
+                            .then(Mono.defer(() -> orderItemRepository.save(managerOrderItemMapper.toEntity(request))));
+                })
                 .map(managerOrderItemMapper::toResponse);
     }
 
@@ -84,34 +112,137 @@ public class ManagerOrderItemService {
     public Mono<ManagerOrderItemResponse> update(Long id, ManagerOrderItemRequest request) {
         return orderItemRepository.findById(id)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("OrderItem not found with id: " + id)))
-                .flatMap(item -> {
-                    int diff = request.getQuantity() - item.getQuantity();
-
-                    Mono<Void> stockAdjustment;
-                    if (diff > 0) {
-                        stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
-                    } else if (diff < 0) {
-                        stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
-                    } else {
-                        stockAdjustment = Mono.empty();
-                    }
-
-                    return stockAdjustment.then(Mono.defer(() -> {
-                        managerOrderItemMapper.updateEntity(request, item);
-                        return orderItemRepository.save(item);
-                    }));
-                })
+                .flatMap(item -> orderReservesStock(item.getOrderId())
+                        .flatMap(reserves -> {
+                            Mono<Void> stockAdjustment = Mono.empty();
+                            if (reserves) {
+                                int diff = request.getQuantity() - item.getQuantity();
+                                if (diff > 0) {
+                                    stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                } else if (diff < 0) {
+                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                }
+                            }
+                            return stockAdjustment.then(Mono.defer(() -> {
+                                managerOrderItemMapper.updateEntity(request, item);
+                                return orderItemRepository.save(item);
+                            }));
+                        }))
                 .map(managerOrderItemMapper::toResponse);
+    }
+
+    @Transactional
+    public Flux<ManagerOrderItemResponse> moveItems(List<Long> orderItemIds, Long targetOrderId) {
+        return orderRepository.findById(targetOrderId)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Target order not found with id: " + targetOrderId)))
+                .flatMap(targetOrder -> orderReservesStock(targetOrderId))
+                .flatMapMany(targetReserves ->
+                        Flux.fromIterable(orderItemIds)
+                                .distinct()
+                                .concatMap(itemId ->
+                                        orderItemRepository.findById(itemId)
+                                                .switchIfEmpty(Mono.error(new ResourceNotFoundException("OrderItem not found with id: " + itemId)))
+                                                .flatMap(item ->
+                                                        orderReservesStock(item.getOrderId())
+                                                                .flatMap(sourceReserves -> {
+                                                                    Mono<Void> stockStep = Mono.empty();
+                                                                    if (sourceReserves && !targetReserves) {
+                                                                        stockStep = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity());
+                                                                    } else if (!sourceReserves && targetReserves) {
+                                                                        stockStep = managerVariantService.deductStock(item.getProductVariantId(), item.getQuantity());
+                                                                    }
+                                                                    return stockStep.then(Mono.defer(() -> {
+                                                                        item.setOrderId(targetOrderId);
+                                                                        return orderItemRepository.save(item);
+                                                                    }));
+                                                                })
+                                                )
+                                                .map(managerOrderItemMapper::toResponse)
+                                )
+                );
+    }
+
+    @Transactional
+    public Mono<List<ManagerOrderItemResponseStructured>> saveBatch(
+            Long orderId,
+            ManagerOrderItemBatchRequest request
+    ) {
+        List<Long> deleteIds = request.getDeleteIds() != null ? request.getDeleteIds() : List.of();
+        List<ManagerOrderItemBatchRequest.UpdateItem> updates = request.getUpdate() != null ? request.getUpdate() : List.of();
+        List<ManagerOrderItemRequest> creates = request.getCreate() != null ? request.getCreate() : List.of();
+
+        return orderRepository.findById(orderId)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Order not found with id: " + orderId)))
+                .flatMap(order -> orderReservesStock(orderId))
+                .flatMap(reserves -> {
+                    Mono<Void> deletesMono = Flux.fromIterable(deleteIds)
+                            .distinct()
+                            .concatMap(id -> orderItemRepository.findById(id)
+                                    .switchIfEmpty(Mono.error(new ResourceNotFoundException("OrderItem not found with id: " + id)))
+                                    .flatMap(item -> {
+                                        if (!orderId.equals(item.getOrderId())) {
+                                            return Mono.error(new IllegalArgumentException("OrderItem " + id + " does not belong to order " + orderId));
+                                        }
+                                        Mono<Void> stockStep = reserves
+                                                ? managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                                : Mono.empty();
+                                        return stockStep.then(orderItemRepository.deleteById(id));
+                                    }))
+                            .then();
+
+                    Mono<Void> updatesMono = Flux.fromIterable(updates)
+                            .concatMap(u -> orderItemRepository.findById(u.getId())
+                                    .switchIfEmpty(Mono.error(new ResourceNotFoundException("OrderItem not found with id: " + u.getId())))
+                                    .flatMap(item -> {
+                                        if (!orderId.equals(item.getOrderId())) {
+                                            return Mono.error(new IllegalArgumentException("OrderItem " + u.getId() + " does not belong to order " + orderId));
+                                        }
+                                        u.setOrderId(orderId);
+                                        Mono<Void> stockAdjustment = Mono.empty();
+                                        if (reserves) {
+                                            int diff = u.getQuantity() - item.getQuantity();
+                                            if (diff > 0) {
+                                                stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                            } else if (diff < 0) {
+                                                stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                            }
+                                        }
+                                        return stockAdjustment.then(Mono.defer(() -> {
+                                            managerOrderItemMapper.updateEntity(u, item);
+                                            return orderItemRepository.save(item);
+                                        }));
+                                    }))
+                            .then();
+
+                    Mono<Void> createsMono = Flux.fromIterable(creates)
+                            .concatMap(c -> {
+                                c.setOrderId(orderId);
+                                Mono<Void> stockStep = reserves
+                                        ? managerVariantService.deductStock(c.getProductVariantId(), c.getQuantity())
+                                        : Mono.empty();
+                                return stockStep
+                                        .then(Mono.defer(() -> orderItemRepository.save(managerOrderItemMapper.toEntity(c))));
+                            })
+                            .then();
+
+                    return deletesMono
+                            .then(updatesMono)
+                            .then(createsMono)
+                            .then(orderItemRepository.findStructuredByOrderId(orderId).collectList());
+                });
     }
 
     @Transactional
     public Mono<Void> delete(Long id) {
         return orderItemRepository.findById(id)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("OrderItem not found with id: " + id)))
-                .flatMap(item ->
-                        managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
-                                .then(orderItemRepository.deleteById(id))
-                );
+                .flatMap(item -> orderReservesStock(item.getOrderId())
+                        .flatMap(reserves -> {
+                            Mono<Void> stockStep = reserves
+                                    ? managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                    : Mono.empty();
+                            return stockStep.then(orderItemRepository.deleteById(id));
+                        }));
     }
 
     public Mono<ManagerPageResponse<ManagerProductOrderResponse>> getOrdersByProduct(

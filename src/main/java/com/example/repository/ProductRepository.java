@@ -287,6 +287,45 @@ public interface ProductRepository extends ReactiveCrudRepository<Product, Long>
     Flux<Product> findByNameContainingIgnoreCaseOrderByNameAsc(String name);
     Flux<Product> findByNameContainingIgnoreCaseAndCategoryIdOrderByNameAsc(String name, Long categoryId);
 
+    Flux<Product> findByBrandIdOrderByNameAsc(Long brandId);
+    Mono<Long> countByBrandId(Long brandId);
+
+    @Query("""
+        SELECT p.*
+        FROM product p
+        LEFT JOIN (
+            SELECT pv.product_id, MAX(oi.id) AS last_order_item_id
+            FROM order_item oi
+            INNER JOIN product_variant pv ON pv.id = oi.product_variant_id
+            GROUP BY pv.product_id
+        ) recent ON recent.product_id = p.id
+        WHERE p.deleted = false
+          AND (:brandId IS NULL OR (:brandId = 0 AND p.brand_id IS NULL) OR p.brand_id = :brandId)
+        ORDER BY recent.last_order_item_id DESC NULLS LAST, p.id DESC
+        LIMIT :limit
+        """)
+    Flux<Product> findRecentlyOrderedProducts(Long brandId, int limit);
+
+    @Query("""
+        SELECT p.*
+        FROM product p
+        WHERE p.deleted = false
+          AND (:categoryId IS NULL OR p.category_id = :categoryId)
+          AND (:brandId IS NULL OR (:brandId = 0 AND p.brand_id IS NULL) OR p.brand_id = :brandId)
+          AND (
+              LOWER(p.name) LIKE LOWER(CONCAT('%', :q, '%'))
+              OR EXISTS (
+                  SELECT 1 FROM product_variant pv
+                  WHERE pv.product_id = p.id
+                    AND pv.deleted = false
+                    AND LOWER(COALESCE(pv.tone_name, '')) LIKE LOWER(CONCAT('%', :q, '%'))
+              )
+          )
+        ORDER BY p.name ASC
+        LIMIT :limit
+        """)
+    Flux<Product> searchByProductOrVariant(String q, Long categoryId, Long brandId, int limit);
+
     // ── Wholesaler: visibles + con al menos 1 plantilla de venta activa ──
 
     @Query("""

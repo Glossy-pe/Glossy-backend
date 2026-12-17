@@ -3,10 +3,16 @@ package com.example.controller.Manager;
 import com.example.dto.admin.response.page.PageResponse;
 import com.example.dto.manager.request.order.ManagerOrderRequest;
 import com.example.dto.manager.request.order.ManagerOrderScheduleRequest;
+import com.example.dto.manager.request.order.ManagerOrderStatusChangeRequest;
+import com.example.dto.manager.request.order_item.ManagerOrderItemBatchRequest;
 import com.example.dto.manager.response.order.ManagerOrderCalendarResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponseFull;
+import com.example.dto.manager.response.order.ManagerOrderStockCheckResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponse;
+import com.example.dto.manager.response.order_item.ManagerOrderItemResponseStructured;
+import jakarta.validation.Valid;
+import java.util.List;
 import com.example.dto.manager.response.page.ManagerPageResponse;
 import com.example.service.manager.order.ManagerOrderRestFullService;
 import com.example.service.manager.order.ManagerOrderService;
@@ -66,6 +72,14 @@ public class ManagerOrderController {
         );
     }
 
+    @GetMapping("/search")
+    public Flux<ManagerOrderResponse> search(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) Long excludeOrderId,
+            @RequestParam(defaultValue = "15") int limit) {
+        return managerOrderService.search(q, excludeOrderId, limit);
+    }
+
     @GetMapping("/{id}")
     public Mono<ManagerOrderResponse> getById(@PathVariable Long id) {
         return managerOrderService.getOrderById(id);
@@ -74,6 +88,18 @@ public class ManagerOrderController {
     @GetMapping("/{id}/full")
     public Mono<ManagerOrderResponseFull> getFullById(@PathVariable Long id) {
         return managerOrderRestFullService.getOrderByIdFull(id);
+    }
+
+    @GetMapping("/{id}/stock-check")
+    public Mono<ManagerOrderStockCheckResponse> checkStock(@PathVariable Long id) {
+        return managerOrderService.checkStock(id);
+    }
+
+    @PatchMapping("/{id}/status")
+    public Mono<ManagerOrderResponse> changeStatus(
+            @PathVariable Long id,
+            @Valid @RequestBody ManagerOrderStatusChangeRequest request) {
+        return managerOrderService.changeStatus(id, request.getOrderStatusId());
     }
 
 
@@ -97,6 +123,13 @@ public class ManagerOrderController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "10") int size) {
         return orderItemService.getVariantByOrderId(id, PageRequest.of(page, size));
+    }
+
+    @PostMapping("/{id}/order-items/batch")
+    public Mono<List<ManagerOrderItemResponseStructured>> saveOrderItemsBatch(
+            @PathVariable Long id,
+            @Valid @RequestBody ManagerOrderItemBatchRequest request) {
+        return orderItemService.saveBatch(id, request);
     }
 
     @PostMapping

@@ -17,7 +17,6 @@ public class ManagerOrderItemResponseStructured {
     private BigDecimal price;
     private BigDecimal definedPrice;
     private BigDecimal amountPaid;
-    private Boolean isSeparated;
     private Boolean isPacked;
     private String image;
 }

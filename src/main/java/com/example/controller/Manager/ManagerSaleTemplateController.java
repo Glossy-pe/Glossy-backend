@@ -37,8 +37,13 @@ public class ManagerSaleTemplateController {
         return service.update(id, request);
     }
 
-    @DeleteMapping("/{id}")
+    @PatchMapping("/{id}/deactivate")
     public Mono<Void> deactivate(@PathVariable Long id) {
         return service.deactivate(id);
+    }
+
+    @DeleteMapping("/{id}")
+    public Mono<Void> delete(@PathVariable Long id) {
+        return service.delete(id);
     }
 }

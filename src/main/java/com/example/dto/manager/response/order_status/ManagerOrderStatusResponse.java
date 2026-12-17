@@ -14,4 +14,6 @@ public class ManagerOrderStatusResponse {
     private String description;
 
     private String hexColor;
+
+    private Boolean reservesStock;
 }
