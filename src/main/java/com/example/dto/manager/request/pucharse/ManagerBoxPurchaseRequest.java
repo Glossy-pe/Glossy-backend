@@ -5,6 +5,7 @@ import lombok.Setter;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
 
 @Getter @Setter @NoArgsConstructor
 public class ManagerBoxPurchaseRequest {
@@ -13,4 +14,11 @@ public class ManagerBoxPurchaseRequest {
     private BigDecimal costPerBox;
     private LocalDateTime purchaseDate; // opcional
     private String notes;
+    private List<ToneBoxCount> variantBoxes;
+
+    @Getter @Setter @NoArgsConstructor
+    public static class ToneBoxCount {
+        private Long variantId;
+        private Integer boxCount;
+    }
 }

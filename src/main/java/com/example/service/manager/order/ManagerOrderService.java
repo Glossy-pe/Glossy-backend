@@ -188,7 +188,7 @@ public class ManagerOrderService {
                                 .flatMap(shouldRestore -> {
                                     Mono<Void> stockStep = shouldRestore
                                             ? orderItemRepository.findByOrderId(id)
-                                                    .concatMap(item -> managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity()))
+                                                    .concatMap(item -> managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity()))
                                                     .then()
                                             : Mono.empty();
                                     return stockStep
@@ -210,7 +210,7 @@ public class ManagerOrderService {
                     if (oldReserves && !newReserves) {
                         // Activa → Cotización: devolver stock de todos los items
                         return orderItemRepository.findByOrderId(orderId)
-                                .concatMap(item -> managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity()))
+                                .concatMap(item -> managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity()))
                                 .then();
                     }
 
@@ -225,8 +225,9 @@ public class ManagerOrderService {
                                         return Mono.error(new InsufficientStockException(
                                                 "Stock insuficiente para activar la orden.", shortages));
                                     }
-                                    return Flux.fromIterable(check.getItems())
-                                            .concatMap(item -> managerVariantService.deductStock(item.getVariantId(), item.getRequestedQuantity()))
+                                    return orderItemRepository.findByOrderId(orderId)
+                                            .concatMap(item -> managerVariantService.deductStockForOrder(
+                                                    item.getProductVariantId(), item.getQuantity(), item.getId()))
                                             .then();
                                 });
                     }

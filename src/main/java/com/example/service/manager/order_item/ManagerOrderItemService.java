@@ -100,11 +100,10 @@ public class ManagerOrderItemService {
     public Mono<ManagerOrderItemResponse> create(ManagerOrderItemRequest request) {
         return orderReservesStock(request.getOrderId())
                 .flatMap(reserves -> {
-                    Mono<Void> stockStep = reserves
-                            ? managerVariantService.deductStock(request.getProductVariantId(), request.getQuantity())
-                            : Mono.empty();
-                    return stockStep
-                            .then(Mono.defer(() -> orderItemRepository.save(managerOrderItemMapper.toEntity(request))));
+                    return orderItemRepository.save(managerOrderItemMapper.toEntity(request))
+                            .flatMap(saved -> (reserves
+                                    ? managerVariantService.deductStockForOrder(saved.getProductVariantId(), saved.getQuantity(), saved.getId())
+                                    : Mono.<Void>empty()).thenReturn(saved));
                 })
                 .map(managerOrderItemMapper::toResponse);
     }
@@ -118,14 +117,14 @@ public class ManagerOrderItemService {
                             Mono<Void> stockAdjustment = Mono.empty();
                             if (reserves) {
                                 if (!Objects.equals(item.getProductVariantId(), request.getProductVariantId())) {
-                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
-                                            .then(managerVariantService.deductStock(request.getProductVariantId(), request.getQuantity()));
+                                    stockAdjustment = managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity())
+                                            .then(managerVariantService.deductStockForOrder(request.getProductVariantId(), request.getQuantity(), item.getId()));
                                 } else {
                                     int diff = request.getQuantity() - item.getQuantity();
                                     if (diff > 0) {
-                                        stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                        stockAdjustment = managerVariantService.deductStockForOrder(item.getProductVariantId(), diff, item.getId());
                                     } else if (diff < 0) {
-                                        stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                        stockAdjustment = managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), Math.abs(diff));
                                     }
                                 }
                             }
@@ -153,9 +152,9 @@ public class ManagerOrderItemService {
                                                                 .flatMap(sourceReserves -> {
                                                                     Mono<Void> stockStep = Mono.empty();
                                                                     if (sourceReserves && !targetReserves) {
-                                                                        stockStep = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity());
+                                                                        stockStep = managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity());
                                                                     } else if (!sourceReserves && targetReserves) {
-                                                                        stockStep = managerVariantService.deductStock(item.getProductVariantId(), item.getQuantity());
+                                                                        stockStep = managerVariantService.deductStockForOrder(item.getProductVariantId(), item.getQuantity(), item.getId());
                                                                     }
                                                                     return stockStep.then(Mono.defer(() -> {
                                                                         item.setOrderId(targetOrderId);
@@ -190,7 +189,7 @@ public class ManagerOrderItemService {
                                             return Mono.error(new IllegalArgumentException("OrderItem " + id + " does not belong to order " + orderId));
                                         }
                                         Mono<Void> stockStep = reserves
-                                                ? managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                                ? managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity())
                                                 : Mono.empty();
                                         return stockStep.then(orderItemRepository.deleteById(id));
                                     }))
@@ -207,14 +206,14 @@ public class ManagerOrderItemService {
                                         Mono<Void> stockAdjustment = Mono.empty();
                                         if (reserves) {
                                             if (!Objects.equals(item.getProductVariantId(), u.getProductVariantId())) {
-                                                stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
-                                                        .then(managerVariantService.deductStock(u.getProductVariantId(), u.getQuantity()));
+                                                stockAdjustment = managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity())
+                                                        .then(managerVariantService.deductStockForOrder(u.getProductVariantId(), u.getQuantity(), item.getId()));
                                             } else {
                                                 int diff = u.getQuantity() - item.getQuantity();
                                                 if (diff > 0) {
-                                                    stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                                    stockAdjustment = managerVariantService.deductStockForOrder(item.getProductVariantId(), diff, item.getId());
                                                 } else if (diff < 0) {
-                                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                                    stockAdjustment = managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), Math.abs(diff));
                                                 }
                                             }
                                         }
@@ -228,11 +227,10 @@ public class ManagerOrderItemService {
                     Mono<Void> createsMono = Flux.fromIterable(creates)
                             .concatMap(c -> {
                                 c.setOrderId(orderId);
-                                Mono<Void> stockStep = reserves
-                                        ? managerVariantService.deductStock(c.getProductVariantId(), c.getQuantity())
-                                        : Mono.empty();
-                                return stockStep
-                                        .then(Mono.defer(() -> orderItemRepository.save(managerOrderItemMapper.toEntity(c))));
+                                return orderItemRepository.save(managerOrderItemMapper.toEntity(c))
+                                        .flatMap(saved -> (reserves
+                                                ? managerVariantService.deductStockForOrder(saved.getProductVariantId(), saved.getQuantity(), saved.getId())
+                                                : Mono.<Void>empty()).thenReturn(saved));
                             })
                             .then();
 
@@ -250,7 +248,7 @@ public class ManagerOrderItemService {
                 .flatMap(item -> orderReservesStock(item.getOrderId())
                         .flatMap(reserves -> {
                             Mono<Void> stockStep = reserves
-                                    ? managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                    ? managerVariantService.restoreStockForOrder(item.getId(), item.getProductVariantId(), item.getQuantity())
                                     : Mono.empty();
                             return stockStep.then(orderItemRepository.deleteById(id));
                         }));

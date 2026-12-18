@@ -9,6 +9,7 @@ import com.example.entity.Purchase;
 import com.example.entity.PurchaseItem;
 import com.example.exception.ResourceNotFoundException;
 import com.example.repository.*;
+import com.example.service.manager.variant.ManagerStockHistoryService;
 import com.example.utils.PurchaseType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -23,6 +24,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.Comparator;
+import java.util.Map;
 import java.util.List;
 
 
@@ -34,6 +36,7 @@ public class ManagerBoxPurchaseService {
     @Autowired private ProductRepository productRepository;
     @Autowired private VariantRepository variantRepository;
     @Autowired private BoxPresentationRepository boxPresentationRepository;
+    @Autowired private ManagerStockHistoryService stockHistoryService;
 
     @Transactional
     public Mono<List<ManagerPurchaseResponse>> registerBoxes(ManagerBoxPurchaseRequest r) {
@@ -67,6 +70,33 @@ public class ManagerBoxPurchaseService {
         int total = pres.getTotalUnits();
         int n = variants.size();
         if (n == 0) throw bad("El producto no tiene variantes activas");
+        if ("SINGLE_TONE".equals(pres.getBoxMode())) {
+            List<ManagerBoxPurchaseRequest.ToneBoxCount> selections = r.getVariantBoxes();
+            if (selections == null || selections.isEmpty()) throw bad("Indica cuántos BOX ingresaron por tono");
+            int count = selections.stream().mapToInt(s -> s.getBoxCount() == null ? 0 : s.getBoxCount()).sum();
+            if (count < 1 || count > 100) throw bad("La cantidad total de BOX debe estar entre 1 y 100");
+            for (var selection : selections) {
+                if (selection.getVariantId() == null || selection.getBoxCount() == null || selection.getBoxCount() < 0
+                        || variants.stream().noneMatch(v -> v.getId().equals(selection.getVariantId())))
+                    throw bad("Revisa las cantidades y tonos seleccionados");
+            }
+            BigDecimal unitCost = r.getCostPerBox().divide(BigDecimal.valueOf(total), 4, RoundingMode.HALF_UP);
+            LocalDateTime date = r.getPurchaseDate() != null ? r.getPurchaseDate() : LocalDateTime.now();
+            return Flux.fromIterable(selections)
+                    .filter(s -> s.getBoxCount() > 0)
+                    .concatMap(selection -> {
+                        ProductVariant variant = variants.stream().filter(v -> v.getId().equals(selection.getVariantId())).findFirst().orElseThrow();
+                        return Flux.range(0, selection.getBoxCount())
+                                .concatMap(i -> saveBox(r, total, date, pres.getBoxMode(), List.of(variant), total, unitCost));
+                    })
+                    .collectList()
+                    .flatMap(boxes -> Flux.fromIterable(selections)
+                            .filter(s -> s.getBoxCount() > 0)
+                            .concatMap(s -> variantRepository.restoreStock(s.getVariantId(), total * s.getBoxCount()))
+                            .then(Mono.just(boxes)));
+        }
+        if (r.getBoxCount() == null || r.getBoxCount() < 1 || r.getBoxCount() > 100)
+            throw bad("boxCount debe estar entre 1 y 100");
         if (total % n != 0)
             throw bad("Las " + total + " unidades del BOX no se dividen exacto entre las "
                     + n + " variantes activas. Corrige la Presentación BOX o las variantes.");
@@ -77,7 +107,7 @@ public class ManagerBoxPurchaseService {
         LocalDateTime date = r.getPurchaseDate() != null ? r.getPurchaseDate() : LocalDateTime.now();
 
         return Flux.range(0, r.getBoxCount())
-                .concatMap(i -> saveBox(r, total, date, variants, perVariant, unitCost))
+                .concatMap(i -> saveBox(r, total, date, pres.getBoxMode(), variants, perVariant, unitCost))
                 .collectList()
                 .flatMap(boxes -> Flux.fromIterable(variants)   // ya ordenadas por id
                         .concatMap(v -> variantRepository
@@ -90,7 +120,7 @@ public class ManagerBoxPurchaseService {
     }
 
     private Mono<ManagerPurchaseResponse> saveBox(
-            ManagerBoxPurchaseRequest r, int total, LocalDateTime date,
+            ManagerBoxPurchaseRequest r, int total, LocalDateTime date, String boxMode,
             List<ProductVariant> variants, int perVariant, BigDecimal unitCost) {
 
         Purchase p = new Purchase();
@@ -112,14 +142,18 @@ public class ManagerBoxPurchaseService {
                 return pi;
             }).toList();
             return purchaseItemRepository.saveAll(items).collectList()
-                    .map(savedItems -> toResponse(saved, savedItems));
+                    .flatMap(savedItems -> {
+                        Map<Long, Integer> quantities = savedItems.stream().collect(java.util.stream.Collectors.toMap(
+                                PurchaseItem::getVariantId, PurchaseItem::getQuantity));
+                        return stockHistoryService.receive(saved.getProductId(), saved.getId(), "BOX", boxMode, date,
+                                        saved.getNotes(), quantities)
+                                .then(Mono.fromSupplier(() -> toResponse(saved, savedItems)));
+                    });
         });
     }
 
     private void validate(ManagerBoxPurchaseRequest r) {
         if (r.getProductId() == null) throw bad("productId es obligatorio");
-        if (r.getBoxCount() == null || r.getBoxCount() < 1 || r.getBoxCount() > 100)
-            throw bad("boxCount debe estar entre 1 y 100");
         if (r.getCostPerBox() == null || r.getCostPerBox().signum() < 0)
             throw bad("costPerBox debe ser 0 o mayor");
     }
