@@ -10,6 +10,7 @@ import com.example.repository.ProductRepository;
 import com.example.repository.PurchaseItemRepository;
 import com.example.repository.PurchaseRepository;
 import com.example.repository.VariantRepository;
+import com.example.service.manager.variant.ManagerStockHistoryService;
 import com.example.utils.PurchaseType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -34,6 +35,7 @@ public class ManagerPurchaseService {
     @Autowired private PurchaseItemRepository purchaseItemRepository;
     @Autowired private ProductRepository productRepository;
     @Autowired private VariantRepository variantRepository;
+    @Autowired private ManagerStockHistoryService stockHistoryService;
 
     @Transactional
     public Mono<ManagerPurchaseResponse> create(ManagerPurchaseRequest r) {
@@ -85,15 +87,21 @@ public class ManagerPurchaseService {
             }).toList();
 
             return purchaseItemRepository.saveAll(items).collectList()
-                    .flatMap(savedItems ->
-                            Flux.fromIterable(savedItems)
+                    .flatMap(savedItems -> {
+                        var quantities = savedItems.stream().collect(Collectors.toMap(
+                                PurchaseItem::getVariantId, PurchaseItem::getQuantity));
+                        return stockHistoryService.receive(saved.getProductId(), saved.getId(), "UNITS",
+                                        saved.getPurchaseDate(), saved.getNotes(), quantities)
+                            .then(Flux.fromIterable(savedItems)
                                     .concatMap(si -> variantRepository
                                             .restoreStock(si.getVariantId(), si.getQuantity())
                                             .flatMap(rows -> rows > 0
                                                     ? Mono.<Void>empty()
                                                     : Mono.<Void>error(new ResourceNotFoundException(
                                                     "Variant not found with id: " + si.getVariantId()))))
-                                    .then(Mono.just(toResponse(saved, savedItems))));
+                                    .then())
+                            .thenReturn(toResponse(saved, savedItems));
+                    });
         });
     }
 

@@ -12,4 +12,5 @@ public class BoxPresentation {
     private Long id;
     private Long productId;
     private Integer totalUnits;
+    private String boxMode = "MIXED_TONES";
 }

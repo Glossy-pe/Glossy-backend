@@ -7,6 +7,7 @@ import lombok.Setter;
 public class ManagerBoxPresentationResponse {
     private Long productId;
     private Integer totalUnits;
+    private String boxMode;
     private int activeVariants;
     private Integer unitsPerVariant;  // null si el total no se divide exacto
     private boolean valid;            // true si se puede registrar BOX

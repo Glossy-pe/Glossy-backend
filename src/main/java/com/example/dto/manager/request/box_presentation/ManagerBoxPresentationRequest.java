@@ -9,4 +9,5 @@ import lombok.Setter;
 @NoArgsConstructor
 public class ManagerBoxPresentationRequest {
     private Integer totalUnits;
+    private String boxMode;
 }

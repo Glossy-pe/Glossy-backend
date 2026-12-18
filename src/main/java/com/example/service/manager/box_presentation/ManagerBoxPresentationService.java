@@ -39,6 +39,14 @@ public class ManagerBoxPresentationService {
                         "Product not found with id: " + productId)))
                 .flatMap(p -> {
                     p.setTotalUnits(r.getTotalUnits());
+                    String mode = r.getBoxMode();
+                    if (mode != null && !mode.isBlank()) {
+                        if (!mode.equals("MIXED_TONES") && !mode.equals("SINGLE_TONE"))
+                            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "boxMode no es válido");
+                        p.setBoxMode(mode);
+                    } else if (p.getBoxMode() == null) {
+                        p.setBoxMode("MIXED_TONES");
+                    }
                     return boxPresentationRepository.save(p);
                 })
                 .flatMap(this::toResponse);
@@ -56,12 +64,16 @@ public class ManagerBoxPresentationService {
                 .count()
                 .map(count -> {
                     int n = count.intValue();
-                    boolean valid = n > 0 && p.getTotalUnits() % n == 0;
+                    String mode = p.getBoxMode() == null ? "MIXED_TONES" : p.getBoxMode();
+                    boolean valid = n > 0 && (mode.equals("SINGLE_TONE") || p.getTotalUnits() % n == 0);
                     ManagerBoxPresentationResponse res = new ManagerBoxPresentationResponse();
                     res.setProductId(p.getProductId());
                     res.setTotalUnits(p.getTotalUnits());
+                    res.setBoxMode(mode);
                     res.setActiveVariants(n);
-                    res.setUnitsPerVariant(valid ? p.getTotalUnits() / n : null);
+                    res.setUnitsPerVariant(valid
+                            ? (mode.equals("SINGLE_TONE") ? p.getTotalUnits() : p.getTotalUnits() / n)
+                            : null);
                     res.setValid(valid);
                     return res;
                 });

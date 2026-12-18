@@ -19,6 +19,8 @@ import reactor.core.publisher.Mono;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.time.LocalDateTime;
+import java.util.Map;
 
 @Service
 public class ManagerVariantService {
@@ -32,6 +34,9 @@ public class ManagerVariantService {
 
     @Autowired
     private ManagerVariantMapper managerVariantMapper;
+
+    @Autowired
+    private ManagerStockHistoryService stockHistoryService;
 
     public Flux<ManagerVariantResponse> getAllVariants() {
         return variantRepository.findAll().map(managerVariantMapper::toResponse);
@@ -51,7 +56,10 @@ public class ManagerVariantService {
         ProductVariant entity = managerVariantMapper.toEntity(request);
 
         return variantRepository.save(entity)
-                .map(managerVariantMapper::toResponse);
+                .flatMap(saved -> stockHistoryService.receive(saved.getProductId(), null, "MANUAL_IN",
+                                LocalDateTime.now(), "Stock inicial de variante",
+                                saved.getStock() > 0 ? Map.of(saved.getId(), saved.getStock()) : Map.of())
+                        .thenReturn(managerVariantMapper.toResponse(saved)));
     }
 
     public Mono<Void> deductStock(Long variantId, int quantity) {
@@ -65,13 +73,25 @@ public class ManagerVariantService {
                 });
     }
 
+    @Transactional
     public Mono<ManagerVariantResponse> update(Long id, ManagerVariantRequest request) {
         return variantRepository.findById(id)
                 .flatMap(variant -> {
-
-                    managerVariantMapper.updateEntity(request, variant);
-
-                    return variantRepository.save(variant);
+                    int oldStock = variant.getStock();
+                    int newStock = request.getStock();
+                    int delta = newStock - oldStock;
+                    Mono<Void> adjustment = delta > 0
+                            ? stockHistoryService.receive(variant.getProductId(), null, "MANUAL_IN", LocalDateTime.now(),
+                                    "Ajuste manual de stock: +" + delta, Map.of(variant.getId(), delta))
+                            : delta < 0
+                                    ? stockHistoryService.markManualRemoval(variant.getId(), -delta, "Ajuste manual de stock")
+                                    : Mono.empty();
+                    Mono<Void> history = stockHistoryService.reconcileAvailableStock(variant.getId(), oldStock)
+                            .then(adjustment);
+                    return history.then(Mono.defer(() -> {
+                        managerVariantMapper.updateEntity(request, variant);
+                        return variantRepository.save(variant);
+                    }));
                 })
                 .map(managerVariantMapper::toResponse);
     }
@@ -85,6 +105,34 @@ public class ManagerVariantService {
                 .flatMap(rows -> rows > 0
                         ? Mono.<Void>empty()
                         : Mono.<Void>error(new ResourceNotFoundException("Variant not found with id: " + variantId)));
+    }
+
+    @Transactional
+    public Mono<Void> deductStockForOrder(Long variantId, int quantity, Long orderItemId) {
+        if (quantity <= 0) return Mono.empty();
+        return variantRepository.findById(variantId)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + variantId)))
+                .flatMap(variant -> stockHistoryService.reconcileAvailableStock(variantId, variant.getStock())
+                        .then(variantRepository.deductStock(variantId, quantity)))
+                .flatMap(rows -> rows == 0
+                        ? Mono.error(new IllegalStateException("Insufficient stock for variant id: " + variantId))
+                        : stockHistoryService.allocateToOrder(variantId, quantity, orderItemId));
+    }
+
+    @Transactional
+    public Mono<Void> restoreStockForOrder(Long orderItemId, Long variantId, int quantity) {
+        if (quantity <= 0) return Mono.empty();
+        return variantRepository.findById(variantId)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + variantId)))
+                .flatMap(variant -> stockHistoryService.releaseFromOrder(orderItemId, variantId, quantity)
+                        .flatMap(released -> {
+                            int untrackedReturn = quantity - released;
+                            Mono<Void> history = untrackedReturn > 0
+                                    ? stockHistoryService.receive(variant.getProductId(), null, "ORDER_RETURN", LocalDateTime.now(),
+                                            "Devolución sin vínculo histórico de unidad", Map.of(variantId, untrackedReturn))
+                                    : Mono.empty();
+                            return history.then(restoreStock(variantId, quantity));
+                        }));
     }
 
     public Mono<ManagerVariantQueryProjectionResponse> getVariantDetail(Long variantId) {
@@ -129,7 +177,16 @@ public class ManagerVariantService {
                                     v.setActive(true);
                                     list.add(v);
                                 }
-                                return variantRepository.saveAll(list);
+                                return variantRepository.saveAll(list)
+                                        .collectList()
+                                        .flatMapMany(created -> {
+                                            Map<Long, Integer> initialStock = created.stream()
+                                                    .filter(v -> v.getStock() > 0)
+                                                    .collect(java.util.stream.Collectors.toMap(ProductVariant::getId, ProductVariant::getStock));
+                                            return stockHistoryService.receive(productId, null, "MANUAL_IN", LocalDateTime.now(),
+                                                            "Stock inicial de variantes en lote", initialStock)
+                                                    .thenMany(Flux.fromIterable(created));
+                                        });
                             });
                 })
                 .map(managerVariantMapper::toResponse);
