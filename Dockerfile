@@ -14,6 +14,8 @@ FROM eclipse-temurin:17-jre
 
 WORKDIR /app
 
+ENV GLOSSY_OAUTH_JWKS_URI=http://oauth2-service:9000/oauth2/jwks
+
 COPY --from=build /app/target/*.jar app.jar
 
 EXPOSE 8080
