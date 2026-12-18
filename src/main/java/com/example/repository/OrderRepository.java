@@ -16,7 +16,9 @@ public interface OrderRepository extends ReactiveCrudRepository<Order, Long> {
         SELECT o.* FROM orders o
         WHERE (:name IS NULL OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
                              OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
-                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
+                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.description, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
         AND (:variantId IS NULL OR EXISTS (
             SELECT 1 FROM order_item oi
             WHERE oi.order_id = o.id AND oi.product_variant_id = :variantId
@@ -50,7 +52,9 @@ public interface OrderRepository extends ReactiveCrudRepository<Order, Long> {
         SELECT COUNT(*) FROM orders o
         WHERE (:name IS NULL OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
                              OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
-                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
+                             OR LOWER(REPLACE(COALESCE(o.customer_address, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%'))
+                             OR LOWER(REPLACE(COALESCE(o.description, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:name, ' ', ''), '%')))
         AND (:variantId IS NULL OR EXISTS (
             SELECT 1 FROM order_item oi
             WHERE oi.order_id = o.id AND oi.product_variant_id = :variantId

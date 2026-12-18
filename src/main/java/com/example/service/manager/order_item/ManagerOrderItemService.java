@@ -27,6 +27,7 @@ import com.example.exception.DuplicateOrderItemException;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 @Service
@@ -116,11 +117,16 @@ public class ManagerOrderItemService {
                         .flatMap(reserves -> {
                             Mono<Void> stockAdjustment = Mono.empty();
                             if (reserves) {
-                                int diff = request.getQuantity() - item.getQuantity();
-                                if (diff > 0) {
-                                    stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
-                                } else if (diff < 0) {
-                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                if (!Objects.equals(item.getProductVariantId(), request.getProductVariantId())) {
+                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                            .then(managerVariantService.deductStock(request.getProductVariantId(), request.getQuantity()));
+                                } else {
+                                    int diff = request.getQuantity() - item.getQuantity();
+                                    if (diff > 0) {
+                                        stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                    } else if (diff < 0) {
+                                        stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                    }
                                 }
                             }
                             return stockAdjustment.then(Mono.defer(() -> {
@@ -200,11 +206,16 @@ public class ManagerOrderItemService {
                                         u.setOrderId(orderId);
                                         Mono<Void> stockAdjustment = Mono.empty();
                                         if (reserves) {
-                                            int diff = u.getQuantity() - item.getQuantity();
-                                            if (diff > 0) {
-                                                stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
-                                            } else if (diff < 0) {
-                                                stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                            if (!Objects.equals(item.getProductVariantId(), u.getProductVariantId())) {
+                                                stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), item.getQuantity())
+                                                        .then(managerVariantService.deductStock(u.getProductVariantId(), u.getQuantity()));
+                                            } else {
+                                                int diff = u.getQuantity() - item.getQuantity();
+                                                if (diff > 0) {
+                                                    stockAdjustment = managerVariantService.deductStock(item.getProductVariantId(), diff);
+                                                } else if (diff < 0) {
+                                                    stockAdjustment = managerVariantService.restoreStock(item.getProductVariantId(), Math.abs(diff));
+                                                }
                                             }
                                         }
                                         return stockAdjustment.then(Mono.defer(() -> {

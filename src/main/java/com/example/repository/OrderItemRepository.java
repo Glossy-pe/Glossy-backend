@@ -26,6 +26,7 @@ public interface OrderItemRepository extends ReactiveCrudRepository<OrderItem, L
             oi.id          AS id,
             oi.order_id          AS order_id,
             pv.id          AS product_variant_id,
+            p.id           AS product_id,
             p.name          AS product_name,
             t.url           AS image,
             pv.tone_name    AS tone_name,
