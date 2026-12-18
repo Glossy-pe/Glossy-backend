@@ -9,6 +9,11 @@ spring:
   webflux:
     base-path: /api
 
+security:
+  jwt:
+    jwk-set-uri: ${GLOSSY_OAUTH_JWKS_URI:http://localhost:9000/oauth2/jwks}
+  manager-emails: ${GLOSSY_MANAGER_EMAILS:ricardoyalico26@gmail.com,rominagamarra615@gmail.com}
+
 springdoc:
   api-docs:
     path: /v3/api-docs
