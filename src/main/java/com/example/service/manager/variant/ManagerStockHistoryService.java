@@ -65,7 +65,7 @@ public class ManagerStockHistoryService {
                 .then(execute("ALTER TABLE variant_stock_batch ADD COLUMN IF NOT EXISTS box_mode VARCHAR(30) NULL"))
                 .then(execute("""
                         INSERT INTO variant_stock_batch(product_id, batch_type, received_at, notes)
-                        SELECT DISTINCT pv.product_id, 'OPENING', NULL,
+                        SELECT DISTINCT pv.product_id, 'OPENING', CAST(NULL AS TIMESTAMP),
                                'Saldo anterior; no hay fecha ni movimientos históricos disponibles'
                         FROM product_variant pv
                         WHERE pv.stock > 0
