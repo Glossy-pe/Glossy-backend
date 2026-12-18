@@ -67,9 +67,6 @@ public class ManagerSecurityConfig {
         }
 
         String scope = jwt.getClaimAsString("scope");
-        if (scope == null || scope.contains("ROLE_CUSTOMER")) {
-            return false;
-        }
-        return scope.contains("ROLE_MANAGER") || scope.contains("ROLE_USER");
+        return scope != null && (scope.contains("ROLE_MANAGER") || scope.contains("ROLE_USER"));
     }
 }
