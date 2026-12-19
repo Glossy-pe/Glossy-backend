@@ -141,8 +141,6 @@ public class ManagerStockHistoryService {
                             SELECT 1
                             FROM variant_stock_unit oversized_unit
                             WHERE oversized_unit.batch_id = b.id
-                              AND oversized_unit.order_item_id IS NULL
-                              AND NOT oversized_unit.manually_removed
                             GROUP BY oversized_unit.variant_id
                             HAVING COUNT(*) > CASE
                                 WHEN COALESCE(bp.box_mode, b.box_mode, last_box.box_mode, 'MIXED_TONES') = 'SINGLE_TONE'
@@ -701,18 +699,12 @@ public class ManagerStockHistoryService {
             return database.sql("""
                     SELECT b.id AS batch_id,
                            u.variant_id,
-                           COUNT(u.id) FILTER (WHERE u.order_item_id IS NULL AND NOT u.manually_removed) AS current_count,
+                           COUNT(u.id) AS current_count,
                            COALESCE(MAX(u.unit_number), 0) AS max_unit_number
                     FROM variant_stock_batch b
                     LEFT JOIN variant_stock_unit u ON u.batch_id = b.id
                     WHERE b.product_id = :productId
                       AND b.batch_type IN ('BOX', 'UNITS', 'MANUAL_IN')
-                      AND EXISTS (
-                          SELECT 1 FROM variant_stock_unit av
-                          WHERE av.batch_id = b.id
-                            AND av.order_item_id IS NULL
-                            AND NOT av.manually_removed
-                      )
                     GROUP BY b.id, u.variant_id, b.received_at
                     ORDER BY b.received_at ASC NULLS LAST, b.id ASC
                     """)
