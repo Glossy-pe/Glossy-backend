@@ -1,5 +1,6 @@
 package com.example.dto.manager.response.variant;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
@@ -12,6 +13,9 @@ public class ManagerStockHistoryResponse {
     private Long productId;
     private String boxMode;
     private Integer boxUnits;
+    private Integer unitsPerVariant;
+    private BigDecimal costPerBox;
+    private boolean boxConfigurationStored;
     private List<Variant> variants = new ArrayList<>();
     private List<Batch> batches = new ArrayList<>();
 
@@ -21,6 +25,8 @@ public class ManagerStockHistoryResponse {
         private String toneName;
         private String toneCode;
         private Integer stock;
+        private Boolean active;
+        private Boolean deleted;
     }
 
     @Getter @Setter @NoArgsConstructor
@@ -47,5 +53,17 @@ public class ManagerStockHistoryResponse {
         private String orderCode;
         private String customerName;
         private LocalDateTime orderDate;
+        private List<Event> events = new ArrayList<>();
+    }
+
+    @Getter @Setter @NoArgsConstructor
+    public static class Event {
+        private Long id;
+        private String type;
+        private LocalDateTime occurredAt;
+        private Long orderId;
+        private String orderCode;
+        private String customerName;
+        private String note;
     }
 }

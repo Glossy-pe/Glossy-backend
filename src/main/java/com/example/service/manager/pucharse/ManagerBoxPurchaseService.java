@@ -55,13 +55,18 @@ public class ManagerBoxPurchaseService {
                                     "El producto no tiene Presentación BOX. Defínela primero.")));
                     Mono<List<ProductVariant>> variants = variantRepository
                             .findByProductId(r.getProductId())
-                            .filter(v -> Boolean.TRUE.equals(v.getActive())
-                                    && !Boolean.TRUE.equals(v.getDeleted()))
+                            .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
                             .sort(Comparator.comparing(ProductVariant::getId))
                             .collectList();
                     return Mono.zip(presentation, variants);
                 })
-                .flatMap(t -> persist(r, t.getT1(), t.getT2()));
+                .flatMap(t -> {
+                    BigDecimal configuredCost = t.getT1().getCostPerBox();
+                    if (configuredCost == null)
+                        return Mono.error(bad("Define el costo por box en el historial de stock antes de registrar ingresos"));
+                    r.setCostPerBox(configuredCost);
+                    return persist(r, t.getT1(), t.getT2());
+                });
     }
 
     private Mono<List<ManagerPurchaseResponse>> persist(
@@ -154,8 +159,6 @@ public class ManagerBoxPurchaseService {
 
     private void validate(ManagerBoxPurchaseRequest r) {
         if (r.getProductId() == null) throw bad("productId es obligatorio");
-        if (r.getCostPerBox() == null || r.getCostPerBox().signum() < 0)
-            throw bad("costPerBox debe ser 0 o mayor");
     }
 
     private ResponseStatusException bad(String msg) {

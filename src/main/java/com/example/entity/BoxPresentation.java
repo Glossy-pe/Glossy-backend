@@ -13,4 +13,5 @@ public class BoxPresentation {
     private Long productId;
     private Integer totalUnits;
     private String boxMode = "MIXED_TONES";
+    private java.math.BigDecimal costPerBox;
 }

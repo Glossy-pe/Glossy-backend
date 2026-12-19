@@ -18,11 +18,19 @@ public class ManagerVariantResponse {
 
     private BigDecimal price;
 
+    private BigDecimal discountPercent;
+
+    private java.time.LocalDateTime discountStartAt;
+
+    private java.time.LocalDateTime discountEndAt;
+
     private int stock;
 
     private Integer position;
 
     private Boolean active = true;
+
+    private Boolean deleted;
 
     private Long productId;
 }

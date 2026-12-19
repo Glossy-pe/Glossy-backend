@@ -16,6 +16,7 @@ public class ManagerPurchaseRequest {
     private BigDecimal totalCost;      // solo BOX
     private LocalDateTime purchaseDate; // opcional
     private String notes;
+    private Boolean distributeIntoExistingBoxes; // solo UNIT: repartir en boxes existentes
     private List<Item> items;
 
     @Getter @Setter @NoArgsConstructor

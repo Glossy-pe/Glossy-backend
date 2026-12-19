@@ -20,4 +20,8 @@ public class ManagerOrderCalendarResponse {
     private String shipper;
     private Long orderStatusId;
     private LocalDateTime scheduledSendAt;
+    private Integer totalUnits;
+    private Integer packedUnits;
+    private Boolean packageComplete;
+    private Boolean stockSeparated;
 }

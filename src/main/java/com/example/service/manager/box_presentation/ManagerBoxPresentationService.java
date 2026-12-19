@@ -10,6 +10,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 
 @Service
 public class ManagerBoxPresentationService {
@@ -38,6 +40,13 @@ public class ManagerBoxPresentationService {
                         : Mono.<BoxPresentation>error(new ResourceNotFoundException(
                         "Product not found with id: " + productId)))
                 .flatMap(p -> {
+                    boolean firstCost = p.getCostPerBox() == null && r.getCostPerBox() != null;
+                    if (r.getCostPerBox() != null && r.getCostPerBox().signum() < 0)
+                        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "costPerBox debe ser 0 o mayor");
+                    if (r.getCostPerBox() != null && p.getCostPerBox() != null
+                            && p.getCostPerBox().compareTo(r.getCostPerBox()) != 0)
+                        throw new ResponseStatusException(HttpStatus.CONFLICT,
+                                "El costo por box ya está definido y no se puede modificar");
                     p.setTotalUnits(r.getTotalUnits());
                     String mode = r.getBoxMode();
                     if (mode != null && !mode.isBlank()) {
@@ -47,7 +56,21 @@ public class ManagerBoxPresentationService {
                     } else if (p.getBoxMode() == null) {
                         p.setBoxMode("MIXED_TONES");
                     }
-                    return boxPresentationRepository.save(p);
+                    if (p.getCostPerBox() == null && r.getCostPerBox() != null)
+                        p.setCostPerBox(r.getCostPerBox());
+                    return boxPresentationRepository.save(p)
+                            .flatMap(saved -> {
+                                if (!firstCost) return Mono.just(saved);
+                                BigDecimal unitCost = saved.getCostPerBox()
+                                        .divide(BigDecimal.valueOf(saved.getTotalUnits()), 4, RoundingMode.HALF_UP);
+                                return variantRepository.findByProductId(saved.getProductId())
+                                        .filter(variant -> !Boolean.TRUE.equals(variant.getDeleted()))
+                                        .concatMap(variant -> {
+                                            variant.setCost(unitCost);
+                                            return variantRepository.save(variant);
+                                        })
+                                        .then(Mono.just(saved));
+                            });
                 })
                 .flatMap(this::toResponse);
     }
@@ -60,7 +83,7 @@ public class ManagerBoxPresentationService {
 
     private Mono<ManagerBoxPresentationResponse> toResponse(BoxPresentation p) {
         return variantRepository.findByProductId(p.getProductId())
-                .filter(v -> Boolean.TRUE.equals(v.getActive()) && !Boolean.TRUE.equals(v.getDeleted()))
+                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
                 .count()
                 .map(count -> {
                     int n = count.intValue();
@@ -70,6 +93,7 @@ public class ManagerBoxPresentationService {
                     res.setProductId(p.getProductId());
                     res.setTotalUnits(p.getTotalUnits());
                     res.setBoxMode(mode);
+                    res.setCostPerBox(p.getCostPerBox());
                     res.setActiveVariants(n);
                     res.setUnitsPerVariant(valid
                             ? (mode.equals("SINGLE_TONE") ? p.getTotalUnits() : p.getTotalUnits() / n)

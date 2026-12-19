@@ -6,6 +6,7 @@ import com.example.dto.manager.request.order.ManagerOrderScheduleRequest;
 import com.example.dto.manager.request.order.ManagerOrderStatusChangeRequest;
 import com.example.dto.manager.request.order_item.ManagerOrderItemBatchRequest;
 import com.example.dto.manager.response.order.ManagerOrderCalendarResponse;
+import com.example.dto.manager.response.order.ManagerOrderHistoryEventResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponseFull;
 import com.example.dto.manager.response.order.ManagerOrderStockCheckResponse;
@@ -16,6 +17,7 @@ import java.util.List;
 import com.example.dto.manager.response.page.ManagerPageResponse;
 import com.example.service.manager.order.ManagerOrderRestFullService;
 import com.example.service.manager.order.ManagerOrderService;
+import com.example.service.manager.order.ManagerOrderHistoryService;
 import com.example.service.manager.order_item.ManagerOrderItemService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -33,6 +35,9 @@ public class ManagerOrderController {
 
     @Autowired
     private ManagerOrderService managerOrderService;
+
+    @Autowired
+    private ManagerOrderHistoryService orderHistoryService;
 
     @Autowired
     private ManagerOrderRestFullService managerOrderRestFullService;
@@ -88,6 +93,11 @@ public class ManagerOrderController {
     @GetMapping("/{id}/full")
     public Mono<ManagerOrderResponseFull> getFullById(@PathVariable Long id) {
         return managerOrderRestFullService.getOrderByIdFull(id);
+    }
+
+    @GetMapping("/{id}/history")
+    public Flux<ManagerOrderHistoryEventResponse> getHistory(@PathVariable Long id) {
+        return orderHistoryService.getHistory(id);
     }
 
     @GetMapping("/{id}/stock-check")

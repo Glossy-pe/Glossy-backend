@@ -20,6 +20,10 @@ public class GuestVariantResponseFull {
 
     private BigDecimal price;
 
+    private BigDecimal regularPrice;
+
+    private BigDecimal discountPercent;
+
     private int stock;
 
     private Integer position;

@@ -2,6 +2,9 @@ package com.example.controller.Manager;
 
 import com.example.dto.manager.request.variant.ManagerVariantBulkRequest;
 import com.example.dto.manager.request.variant.ManagerVariantRequest;
+import com.example.dto.manager.request.variant.ManagerStockRemovalRequest;
+import com.example.dto.manager.request.variant.ManagerStockFoundRequest;
+import com.example.dto.manager.request.variant.ManagerVariantDiscountRequest;
 import com.example.dto.manager.response.images.ManagerProductImageResponse;
 import com.example.dto.manager.response.images.ManagerVariantImageResponse;
 import com.example.dto.manager.response.variant.ManagerVariantResponse;
@@ -44,6 +47,26 @@ public class ManagerVariantController {
         return managerStockHistoryService.getProductHistory(productId);
     }
 
+    @PostMapping("/stock-history/{productId}/remove")
+    public Mono<Void> removeStockUnits(@PathVariable Long productId, @RequestBody ManagerStockRemovalRequest request) {
+        return managerVariantService.removeStockUnits(productId, request);
+    }
+
+    @PostMapping("/stock-history/{productId}/found")
+    public Mono<Void> restoreFoundStockUnits(@PathVariable Long productId, @RequestBody ManagerStockFoundRequest request) {
+        return managerVariantService.restoreFoundStockUnits(productId, request);
+    }
+
+    @DeleteMapping("/stock-history/{productId}/batches/{batchId}")
+    public Mono<Void> deleteStockBatch(@PathVariable Long productId, @PathVariable Long batchId) {
+        return managerStockHistoryService.deleteBatch(productId, batchId);
+    }
+
+    @DeleteMapping("/stock-history/{productId}/units/{unitId}")
+    public Mono<Void> deleteStockUnit(@PathVariable Long productId, @PathVariable Long unitId) {
+        return managerStockHistoryService.deleteUnit(productId, unitId);
+    }
+
     @PostMapping("/bulk")
     public Flux<ManagerVariantResponse> createBulk(@RequestBody ManagerVariantBulkRequest request) {
         return managerVariantService.createBulk(request);
@@ -70,6 +93,13 @@ public class ManagerVariantController {
             @RequestBody ManagerVariantRequest request
     ) {
         return managerVariantService.update(id, request);
+    }
+
+    @PutMapping("/{id}/discount")
+    public Mono<ManagerVariantResponse> setDiscount(
+            @PathVariable Long id,
+            @RequestBody ManagerVariantDiscountRequest request) {
+        return managerVariantService.setDiscount(id, request);
     }
 
     @DeleteMapping("/{id}")
