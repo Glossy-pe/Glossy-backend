@@ -6,6 +6,7 @@ import com.example.exception.ResourceNotFoundException;
 import com.example.repository.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
+import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -19,6 +20,7 @@ public class ManagerBoxPresentationService {
     @Autowired private BoxPresentationRepository boxPresentationRepository;
     @Autowired private ProductRepository productRepository;
     @Autowired private VariantRepository variantRepository;
+    @Autowired private DatabaseClient database;
 
     public Mono<ManagerBoxPresentationResponse> getByProductId(Long productId) {
         return boxPresentationRepository.findByProductId(productId)
@@ -40,13 +42,11 @@ public class ManagerBoxPresentationService {
                         : Mono.<BoxPresentation>error(new ResourceNotFoundException(
                         "Product not found with id: " + productId)))
                 .flatMap(p -> {
-                    boolean firstCost = p.getCostPerBox() == null && r.getCostPerBox() != null;
                     if (r.getCostPerBox() != null && r.getCostPerBox().signum() < 0)
                         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "costPerBox debe ser 0 o mayor");
-                    if (r.getCostPerBox() != null && p.getCostPerBox() != null
-                            && p.getCostPerBox().compareTo(r.getCostPerBox()) != 0)
-                        throw new ResponseStatusException(HttpStatus.CONFLICT,
-                                "El costo por box ya está definido y no se puede modificar");
+                    boolean costOrUnitsChanged = (r.getCostPerBox() != null
+                            && (p.getCostPerBox() == null || p.getCostPerBox().compareTo(r.getCostPerBox()) != 0))
+                            || !java.util.Objects.equals(p.getTotalUnits(), r.getTotalUnits());
                     p.setTotalUnits(r.getTotalUnits());
                     String mode = r.getBoxMode();
                     if (mode != null && !mode.isBlank()) {
@@ -56,20 +56,27 @@ public class ManagerBoxPresentationService {
                     } else if (p.getBoxMode() == null) {
                         p.setBoxMode("MIXED_TONES");
                     }
-                    if (p.getCostPerBox() == null && r.getCostPerBox() != null)
+                    if (r.getCostPerBox() != null)
                         p.setCostPerBox(r.getCostPerBox());
                     return boxPresentationRepository.save(p)
                             .flatMap(saved -> {
-                                if (!firstCost) return Mono.just(saved);
-                                BigDecimal unitCost = saved.getCostPerBox()
-                                        .divide(BigDecimal.valueOf(saved.getTotalUnits()), 4, RoundingMode.HALF_UP);
-                                return variantRepository.findByProductId(saved.getProductId())
-                                        .filter(variant -> !Boolean.TRUE.equals(variant.getDeleted()))
-                                        .concatMap(variant -> {
-                                            variant.setCost(unitCost);
-                                            return variantRepository.save(variant);
-                                        })
-                                        .then(Mono.just(saved));
+                                Mono<Void> updateCosts = (!costOrUnitsChanged || saved.getCostPerBox() == null || saved.getTotalUnits() == null || saved.getTotalUnits() <= 0)
+                                        ? Mono.empty()
+                                        : variantRepository.findByProductId(saved.getProductId())
+                                                .filter(variant -> !Boolean.TRUE.equals(variant.getDeleted()))
+                                                .concatMap(variant -> {
+                                                    BigDecimal unitCost = saved.getCostPerBox()
+                                                            .divide(BigDecimal.valueOf(saved.getTotalUnits()), 4, RoundingMode.HALF_UP);
+                                                    variant.setCost(unitCost);
+                                                    return variantRepository.save(variant);
+                                                })
+                                                .then();
+                                Mono<Void> resetHistoryMono = Boolean.TRUE.equals(r.getResetHistory())
+                                        ? database.sql("DELETE FROM variant_stock_batch WHERE product_id = :productId")
+                                                .bind("productId", saved.getProductId())
+                                                .fetch().rowsUpdated().then()
+                                        : Mono.empty();
+                                return updateCosts.then(resetHistoryMono).thenReturn(saved);
                             });
                 })
                 .flatMap(this::toResponse);

@@ -11,4 +11,5 @@ public class ManagerBoxPresentationRequest {
     private Integer totalUnits;
     private String boxMode;
     private java.math.BigDecimal costPerBox;
+    private Boolean resetHistory;
 }
