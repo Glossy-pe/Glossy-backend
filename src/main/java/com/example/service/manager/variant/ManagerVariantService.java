@@ -145,7 +145,7 @@ public class ManagerVariantService {
                         .flatMap(released -> {
                             int untrackedReturn = quantity - released;
                             Mono<Void> history = untrackedReturn > 0
-                                    ? stockHistoryService.receive(variant.getProductId(), null, "ORDER_RETURN", LocalDateTime.now(),
+                                    ? stockHistoryService.receiveIntoExistingBoxes(variant.getProductId(), null, LocalDateTime.now(),
                                             "Devolución sin vínculo histórico de unidad", Map.of(variantId, untrackedReturn))
                                     : Mono.empty();
                             return history.then(restoreStock(variantId, quantity));
