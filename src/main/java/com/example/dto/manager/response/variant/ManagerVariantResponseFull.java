@@ -27,6 +27,8 @@ public class ManagerVariantResponseFull {
 
     private Boolean active = true;
 
+    private Boolean deleted;
+
     private Long productId;
 
     private List<ManagerVariantImageResponse> images;

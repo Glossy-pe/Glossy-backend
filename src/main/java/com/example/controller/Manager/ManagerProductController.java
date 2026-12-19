@@ -13,10 +13,12 @@ import org.springframework.web.bind.annotation.*;
 
 import com.example.dto.admin.response.page.PageResponse;
 import com.example.dto.manager.request.product.ManagerProductRequest;
+import com.example.dto.manager.request.product.ManagerInitialProductSetupRequest;
 import com.example.dto.manager.response.product.ManagerProductResponse;
 import com.example.dto.manager.response.product.ManagerProductResponseFull;
 import com.example.service.manager.product.ManagerProductRestFullService;
 import com.example.service.manager.product.ManagerProductService;
+import com.example.service.manager.product.ManagerInitialProductSetupService;
 import com.example.service.manager.variant.ManagerVariantService;
 
 @RestController
@@ -32,6 +34,9 @@ public class ManagerProductController {
 
     @Autowired
     private ManagerVariantService managerVariantService;
+
+    @Autowired
+    private ManagerInitialProductSetupService initialProductSetupService;
 
     @Autowired
     private ManagerProductImageService managerProductImageService;
@@ -54,6 +59,13 @@ public class ManagerProductController {
     @GetMapping("/{id}/variants")
     public Flux<ManagerVariantResponse> getVariantsByProductId(@PathVariable Long id) {
         return managerVariantService.getVariantByProductId(id);
+    }
+
+    @PostMapping("/{id}/initial-stock-setup")
+    public Mono<ManagerInitialProductSetupService.SetupResult> setupInitialStock(
+            @PathVariable Long id,
+            @RequestBody ManagerInitialProductSetupRequest request) {
+        return initialProductSetupService.setup(id, request);
     }
 
     @GetMapping("/{id}/images")

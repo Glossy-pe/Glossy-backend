@@ -25,6 +25,12 @@ public class ProductVariant extends SoftDeletable {
 
     private BigDecimal price;
 
+    private BigDecimal discountPercent = BigDecimal.ZERO;
+
+    private java.time.LocalDateTime discountStartAt;
+
+    private java.time.LocalDateTime discountEndAt;
+
     private int stock;
 
     private Integer position;

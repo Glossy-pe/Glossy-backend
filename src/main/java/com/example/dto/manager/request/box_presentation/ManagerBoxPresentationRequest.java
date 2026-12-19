@@ -10,4 +10,5 @@ import lombok.Setter;
 public class ManagerBoxPresentationRequest {
     private Integer totalUnits;
     private String boxMode;
+    private java.math.BigDecimal costPerBox;
 }

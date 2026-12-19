@@ -246,7 +246,7 @@ public class ManagerOrderService {
 
     public Flux<ManagerOrderCalendarResponse> getScheduledBetween(LocalDateTime from, LocalDateTime to) {
         return orderRepository.findScheduledBetween(from, to)
-                .map(managerOrderMapper::toCalendarResponse);
+                .flatMap(this::toCalendarResponse);
     }
 
     public Mono<ManagerOrderCalendarResponse> updateScheduledSendAt(Long id, LocalDateTime scheduledSendAt) {
@@ -254,7 +254,28 @@ public class ManagerOrderService {
                 .flatMap(rows -> rows == 0
                         ? Mono.error(new ResourceNotFoundException("Order not found with id: " + id))
                         : orderRepository.findById(id))
-                .map(managerOrderMapper::toCalendarResponse);
+                .flatMap(this::toCalendarResponse);
+    }
+
+    private Mono<ManagerOrderCalendarResponse> toCalendarResponse(Order order) {
+        ManagerOrderCalendarResponse response = managerOrderMapper.toCalendarResponse(order);
+        Mono<List<com.example.entity.OrderItem>> items = orderItemRepository.findByOrderId(order.getId()).collectList();
+        Mono<Boolean> separated = order.getOrderStatusId() == null
+                ? Mono.just(true)
+                : orderStatusRepository.findById(order.getOrderStatusId())
+                    .map(status -> !Boolean.FALSE.equals(status.getReservesStock()))
+                    .defaultIfEmpty(true);
+        return Mono.zip(items, separated).map(tuple -> {
+            int total = tuple.getT1().stream().mapToInt(item -> Math.max(0, item.getQuantity())).sum();
+            int packed = tuple.getT1().stream()
+                    .filter(item -> Boolean.TRUE.equals(item.getIsPacked()))
+                    .mapToInt(item -> Math.max(0, item.getQuantity())).sum();
+            response.setTotalUnits(total);
+            response.setPackedUnits(packed);
+            response.setPackageComplete(total > 0 && packed >= total);
+            response.setStockSeparated(tuple.getT2());
+            return response;
+        });
     }
 
     private String generateOrderCode() {

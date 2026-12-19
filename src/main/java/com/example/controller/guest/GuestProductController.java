@@ -12,6 +12,9 @@ import org.springframework.web.bind.annotation.*;
 
 import reactor.core.publisher.Mono;
 
+import java.math.BigDecimal;
+import java.util.List;
+
 @RestController
 @RequestMapping("/guest/products")
 @RequiredArgsConstructor
@@ -25,13 +28,18 @@ public class GuestProductController {
             @RequestParam(defaultValue = "10") int size,
             @RequestParam(required = false) Long categoryId,
             @RequestParam(required = false) String sort,
+            @RequestParam(required = false) List<Long> facetIds,
+            @RequestParam(required = false) List<Long> brandIds,
+            @RequestParam(required = false) BigDecimal minPrice,
+            @RequestParam(required = false) BigDecimal maxPrice,
+            @RequestParam(required = false) Integer minRating,
             @RequestParam(defaultValue = "retail") String audience) {
 
         if (isWholesale(audience)) {
             return guestProductRestFullService.getWholesaleProductsFull(PageRequest.of(page, size));
         }
         return guestProductRestFullService.getAllProductsFull(
-                PageRequest.of(page, size), categoryId, sort);
+                PageRequest.of(page, size), categoryId, sort, facetIds, brandIds, minPrice, maxPrice, minRating);
     }
 
     @GetMapping("/{id}")
@@ -44,8 +52,14 @@ public class GuestProductController {
     @GetMapping("/search")
     public Flux<GuestProductResponseFull> search(
             @RequestParam String q,
-            @RequestParam(required = false) Long categoryId) {
-        return guestProductRestFullService.searchProductsFull(q, categoryId);
+            @RequestParam(required = false) Long categoryId,
+            @RequestParam(required = false) List<Long> facetIds,
+            @RequestParam(required = false) List<Long> brandIds,
+            @RequestParam(required = false) BigDecimal minPrice,
+            @RequestParam(required = false) BigDecimal maxPrice,
+            @RequestParam(required = false) Integer minRating) {
+        return guestProductRestFullService.searchProductsFull(
+                q, categoryId, facetIds, brandIds, minPrice, maxPrice, minRating);
     }
 
     private static boolean isWholesale(String audience) {

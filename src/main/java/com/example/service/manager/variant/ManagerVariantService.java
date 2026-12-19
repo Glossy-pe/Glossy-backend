@@ -2,6 +2,9 @@ package com.example.service.manager.variant;
 
 import com.example.dto.manager.request.variant.ManagerVariantBulkRequest;
 import com.example.dto.manager.request.variant.ManagerVariantRequest;
+import com.example.dto.manager.request.variant.ManagerStockRemovalRequest;
+import com.example.dto.manager.request.variant.ManagerStockFoundRequest;
+import com.example.dto.manager.request.variant.ManagerVariantDiscountRequest;
 import com.example.dto.manager.response.variant.ManagerVariantResponse;
 import com.example.dto.manager.response.variant.ManagerVariantQueryProjectionResponse;
 import com.example.entity.ProductVariant;
@@ -54,12 +57,10 @@ public class ManagerVariantService {
 
     public Mono<ManagerVariantResponse> create(ManagerVariantRequest request) {
         ProductVariant entity = managerVariantMapper.toEntity(request);
+        entity.setStock(0);
 
         return variantRepository.save(entity)
-                .flatMap(saved -> stockHistoryService.receive(saved.getProductId(), null, "MANUAL_IN",
-                                LocalDateTime.now(), "Stock inicial de variante",
-                                saved.getStock() > 0 ? Map.of(saved.getId(), saved.getStock()) : Map.of())
-                        .thenReturn(managerVariantMapper.toResponse(saved)));
+                .map(managerVariantMapper::toResponse);
     }
 
     public Mono<Void> deductStock(Long variantId, int quantity) {
@@ -75,23 +76,39 @@ public class ManagerVariantService {
 
     @Transactional
     public Mono<ManagerVariantResponse> update(Long id, ManagerVariantRequest request) {
+        if (request.getPrice() == null || request.getPrice().signum() < 0)
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "El precio debe ser 0 o mayor."));
         return variantRepository.findById(id)
                 .flatMap(variant -> {
-                    int oldStock = variant.getStock();
-                    int newStock = request.getStock();
-                    int delta = newStock - oldStock;
-                    Mono<Void> adjustment = delta > 0
-                            ? stockHistoryService.receive(variant.getProductId(), null, "MANUAL_IN", LocalDateTime.now(),
-                                    "Ajuste manual de stock: +" + delta, Map.of(variant.getId(), delta))
-                            : delta < 0
-                                    ? stockHistoryService.markManualRemoval(variant.getId(), -delta, "Ajuste manual de stock")
-                                    : Mono.empty();
-                    Mono<Void> history = stockHistoryService.reconcileAvailableStock(variant.getId(), oldStock)
-                            .then(adjustment);
-                    return history.then(Mono.defer(() -> {
-                        managerVariantMapper.updateEntity(request, variant);
-                        return variantRepository.save(variant);
-                    }));
+                    if (request.getStock() != variant.getStock())
+                        return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                                "El stock no se puede editar desde la variante; registra un ingreso o retiro."));
+                    int currentStock = variant.getStock();
+                    managerVariantMapper.updateEntity(request, variant);
+                    variant.setStock(currentStock);
+                    return variantRepository.save(variant);
+                })
+                .map(managerVariantMapper::toResponse);
+    }
+
+    @Transactional
+    public Mono<ManagerVariantResponse> setDiscount(Long id, ManagerVariantDiscountRequest request) {
+        if (request.getDiscountPercent() == null || request.getDiscountPercent().signum() < 0
+                || request.getDiscountPercent().compareTo(new java.math.BigDecimal("80")) > 0)
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "El descuento debe estar entre 0% y 80%"));
+        if (request.getDiscountStartAt() != null && request.getDiscountEndAt() != null
+                && !request.getDiscountEndAt().isAfter(request.getDiscountStartAt()))
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "La fecha final debe ser posterior a la inicial"));
+        return variantRepository.findById(id)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + id)))
+                .flatMap(variant -> {
+                    variant.setDiscountPercent(request.getDiscountPercent());
+                    variant.setDiscountStartAt(request.getDiscountPercent().signum() == 0 ? null : request.getDiscountStartAt());
+                    variant.setDiscountEndAt(request.getDiscountPercent().signum() == 0 ? null : request.getDiscountEndAt());
+                    return variantRepository.save(variant);
                 })
                 .map(managerVariantMapper::toResponse);
     }
@@ -135,6 +152,49 @@ public class ManagerVariantService {
                         }));
     }
 
+    @Transactional
+    public Mono<Void> removeStockUnits(Long productId, ManagerStockRemovalRequest request) {
+        if (request.getVariantId() == null || request.getQuantity() == null || request.getQuantity() < 1)
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Selecciona variante y cantidad"));
+        String reason = request.getReason() == null ? "" : request.getReason().trim().toUpperCase();
+        if (!List.of("LOST", "DAMAGED", "OTHER").contains(reason))
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "El motivo no es válido"));
+        String notes = request.getNotes() == null || request.getNotes().isBlank()
+                ? reason.equals("LOST") ? "Unidad perdida" : reason.equals("DAMAGED") ? "Unidad dañada" : "Retiro manual"
+                : request.getNotes().trim();
+        String eventType = reason.equals("OTHER") ? "MANUAL" : reason;
+        return variantRepository.findById(request.getVariantId())
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + request.getVariantId())))
+                .flatMap(variant -> {
+                    if (!variant.getProductId().equals(productId))
+                        return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "La variante no pertenece al producto"));
+                    if (variant.getStock() < request.getQuantity())
+                        return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "La cantidad supera el stock disponible"));
+                    return stockHistoryService.reconcileAvailableStock(variant.getId(), variant.getStock())
+                            .then(variantRepository.deductStock(variant.getId(), request.getQuantity()))
+                            .flatMap(rows -> rows == 1
+                                    ? stockHistoryService.markManualRemoval(variant.getId(), request.getQuantity(), eventType, notes)
+                                    : Mono.error(new IllegalStateException("No hay suficiente stock disponible")));
+                });
+    }
+
+    @Transactional
+    public Mono<Void> restoreFoundStockUnits(Long productId, ManagerStockFoundRequest request) {
+        if (request.getVariantId() == null || request.getQuantity() == null || request.getQuantity() < 1)
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Selecciona variante y cantidad"));
+        return variantRepository.findById(request.getVariantId())
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + request.getVariantId())))
+                .flatMap(variant -> {
+                    if (!variant.getProductId().equals(productId))
+                        return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "La variante no pertenece al producto"));
+                    return stockHistoryService.restoreFoundLostUnits(variant.getId(), request.getQuantity(), request.getNotes())
+                            .then(variantRepository.restoreStock(variant.getId(), request.getQuantity()))
+                            .flatMap(rows -> rows == 1
+                                    ? Mono.empty()
+                                    : Mono.error(new IllegalStateException("No se pudo actualizar el stock de la pieza encontrada")));
+                });
+    }
+
     public Mono<ManagerVariantQueryProjectionResponse> getVariantDetail(Long variantId) {
         return variantRepository.findVariantDetailById(variantId)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("Variant not found with id: " + variantId)));
@@ -149,8 +209,6 @@ public class ManagerVariantService {
         if (r.getCost() == null || r.getCost().signum() < 0
                 || r.getPrice() == null || r.getPrice().signum() < 0)
             return bad("Costo y precio deben ser 0 o mayores");
-        if (r.getStock() == null || r.getStock() < 0)
-            return bad("El stock debe ser 0 o mayor");
 
         Long productId = r.getProductId();
         String toneCode = r.getToneCode() != null ? r.getToneCode() : "#000000";
@@ -172,21 +230,12 @@ public class ManagerVariantService {
                                     v.setToneCode(toneCode);
                                     v.setCost(r.getCost());
                                     v.setPrice(r.getPrice());
-                                    v.setStock(r.getStock());
+                                    v.setStock(0);
                                     v.setPosition(n);
                                     v.setActive(true);
                                     list.add(v);
                                 }
-                                return variantRepository.saveAll(list)
-                                        .collectList()
-                                        .flatMapMany(created -> {
-                                            Map<Long, Integer> initialStock = created.stream()
-                                                    .filter(v -> v.getStock() > 0)
-                                                    .collect(java.util.stream.Collectors.toMap(ProductVariant::getId, ProductVariant::getStock));
-                                            return stockHistoryService.receive(productId, null, "MANUAL_IN", LocalDateTime.now(),
-                                                            "Stock inicial de variantes en lote", initialStock)
-                                                    .thenMany(Flux.fromIterable(created));
-                                        });
+                                return variantRepository.saveAll(list);
                             });
                 })
                 .map(managerVariantMapper::toResponse);

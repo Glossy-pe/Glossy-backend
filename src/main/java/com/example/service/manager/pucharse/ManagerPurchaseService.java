@@ -90,8 +90,12 @@ public class ManagerPurchaseService {
                     .flatMap(savedItems -> {
                         var quantities = savedItems.stream().collect(Collectors.toMap(
                                 PurchaseItem::getVariantId, PurchaseItem::getQuantity));
-                        return stockHistoryService.receive(saved.getProductId(), saved.getId(), "UNITS",
+                        Mono<Void> stockFlow = Boolean.TRUE.equals(r.getDistributeIntoExistingBoxes())
+                                ? stockHistoryService.receiveIntoExistingBoxes(saved.getProductId(), saved.getId(),
                                         saved.getPurchaseDate(), saved.getNotes(), quantities)
+                                : stockHistoryService.receive(saved.getProductId(), saved.getId(), "UNITS",
+                                        saved.getPurchaseDate(), saved.getNotes(), quantities);
+                        return stockFlow
                             .then(Flux.fromIterable(savedItems)
                                     .concatMap(si -> variantRepository
                                             .restoreStock(si.getVariantId(), si.getQuantity())
