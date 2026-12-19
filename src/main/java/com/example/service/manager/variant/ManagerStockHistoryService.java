@@ -105,7 +105,8 @@ public class ManagerStockHistoryService {
                         WHERE b.batch_type = 'OPENING'
                         ON CONFLICT(batch_id, variant_id, unit_number) DO NOTHING
                         """))
-                .then(normalizeLegacyBatches());
+                .then(normalizeLegacyBatches())
+                .then(consolidateUntrackedReturnBatches());
     }
 
     private Mono<Void> normalizeLegacyBatches() {
@@ -704,9 +705,10 @@ public class ManagerStockHistoryService {
                     FROM variant_stock_batch b
                     LEFT JOIN variant_stock_unit u ON u.batch_id = b.id
                     WHERE b.product_id = :productId
-                      AND b.batch_type IN ('BOX', 'UNITS', 'MANUAL_IN')
-                    GROUP BY b.id, u.variant_id, b.received_at
-                    ORDER BY b.received_at ASC NULLS LAST, b.id ASC
+                      AND b.batch_type IN ('BOX', 'UNITS', 'MANUAL_IN', 'ORDER_RETURN')
+                    GROUP BY b.id, u.variant_id, b.batch_type, b.received_at
+                    ORDER BY CASE WHEN b.batch_type = 'ORDER_RETURN' THEN 1 ELSE 0 END ASC,
+                             b.received_at ASC NULLS LAST, b.id ASC
                     """)
                     .bind("productId", productId)
                     .map((row, meta) -> new BatchVariantOccupancy(
@@ -867,6 +869,137 @@ public class ManagerStockHistoryService {
                             .then();
                 });
     }
+
+    @Transactional
+    public Mono<Void> consolidateUntrackedReturnBatches() {
+        return database.sql("SELECT DISTINCT product_id FROM variant_stock_batch WHERE batch_type = 'ORDER_RETURN'")
+                .map((row, meta) -> row.get("product_id", Long.class))
+                .all()
+                .concatMap(this::consolidateUntrackedReturnBatchesForProduct)
+                .then();
+    }
+
+    private Mono<Void> consolidateUntrackedReturnBatchesForProduct(Long productId) {
+        Mono<Integer> activeVariantCountMono = variantRepository.findByProductId(productId)
+                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
+                .count()
+                .map(c -> Math.max(1, c.intValue()));
+
+        return Mono.zip(
+                presentationRepository.findByProductId(productId)
+                        .map(bp -> new PresentationInfo(bp.getBoxMode() == null ? "MIXED_TONES" : bp.getBoxMode(), bp.getTotalUnits()))
+                        .defaultIfEmpty(new PresentationInfo("MIXED_TONES", 0)),
+                activeVariantCountMono
+        ).flatMap(tuple -> {
+            PresentationInfo presentation = tuple.getT1();
+            int activeVariants = tuple.getT2();
+            int totalUnits = presentation.totalUnits() == null ? 0 : presentation.totalUnits();
+            if (totalUnits <= 0) return Mono.empty();
+            int maxPerVariant = "SINGLE_TONE".equals(presentation.boxMode())
+                    ? totalUnits
+                    : Math.max(1, totalUnits / activeVariants);
+
+            Mono<List<LooseUnitRef>> looseUnitsMono = database.sql("""
+                    SELECT u.id AS unit_id, u.batch_id, u.variant_id
+                    FROM variant_stock_unit u
+                    JOIN variant_stock_batch b ON b.id = u.batch_id
+                    WHERE b.product_id = :productId
+                      AND b.batch_type = 'ORDER_RETURN'
+                      AND u.order_item_id IS NULL
+                      AND NOT u.manually_removed
+                    ORDER BY b.received_at ASC NULLS LAST, b.id ASC, u.id ASC
+                    """)
+                    .bind("productId", productId)
+                    .map((row, meta) -> new LooseUnitRef(
+                            row.get("unit_id", Long.class),
+                            row.get("batch_id", Long.class),
+                            row.get("variant_id", Long.class)))
+                    .all().collectList();
+
+            Mono<List<BatchVariantOccupancy>> targetsMono = database.sql("""
+                    SELECT b.id AS batch_id,
+                           u.variant_id,
+                           COUNT(u.id) AS current_count,
+                           COALESCE(MAX(u.unit_number), 0) AS max_unit_number
+                    FROM variant_stock_batch b
+                    LEFT JOIN variant_stock_unit u ON u.batch_id = b.id
+                    WHERE b.product_id = :productId
+                      AND b.batch_type IN ('BOX', 'UNITS', 'MANUAL_IN', 'ORDER_RETURN')
+                    GROUP BY b.id, u.variant_id, b.batch_type, b.received_at
+                    ORDER BY CASE WHEN b.batch_type = 'ORDER_RETURN' THEN 1 ELSE 0 END ASC,
+                             b.received_at ASC NULLS LAST, b.id ASC
+                    """)
+                    .bind("productId", productId)
+                    .map((row, meta) -> new BatchVariantOccupancy(
+                            row.get("batch_id", Long.class),
+                            row.get("variant_id", Long.class),
+                            row.get("current_count", Long.class).intValue(),
+                            row.get("max_unit_number", Integer.class)))
+                    .all().collectList();
+
+            return Mono.zip(looseUnitsMono, targetsMono).flatMap(data -> {
+                List<LooseUnitRef> looseUnits = data.getT1();
+                if (looseUnits.isEmpty()) return Mono.empty();
+
+                Map<Long, Map<Long, int[]>> batchMap = new LinkedHashMap<>();
+                for (BatchVariantOccupancy row : data.getT2()) {
+                    Map<Long, int[]> perVariant = batchMap.computeIfAbsent(row.batchId(), k -> new LinkedHashMap<>());
+                    if (row.variantId() != null) {
+                        perVariant.put(row.variantId(), new int[]{row.currentCount(), row.maxUnitNumber()});
+                    }
+                }
+
+                List<UnitReassignment> moves = new ArrayList<>();
+                for (LooseUnitRef unit : looseUnits) {
+                    for (Map.Entry<Long, Map<Long, int[]>> batchEntry : batchMap.entrySet()) {
+                        Long targetBatchId = batchEntry.getKey();
+                        if (targetBatchId.equals(unit.batchId())) break; // ya está en el batch más prioritario posible
+                        Map<Long, int[]> perVariant = batchEntry.getValue();
+                        if ("SINGLE_TONE".equals(presentation.boxMode())
+                                && !perVariant.isEmpty()
+                                && !perVariant.containsKey(unit.variantId())) {
+                            continue;
+                        }
+                        int[] stats = perVariant.getOrDefault(unit.variantId(), new int[]{0, 0});
+                        if (stats[0] >= maxPerVariant) continue;
+
+                        int nextUnitNumber = stats[1] + 1;
+                        moves.add(new UnitReassignment(unit.unitId(), targetBatchId, nextUnitNumber));
+                        perVariant.put(unit.variantId(), new int[]{stats[0] + 1, nextUnitNumber});
+
+                        // descontar de su batch origen en el mapa en memoria
+                        Map<Long, int[]> origin = batchMap.get(unit.batchId());
+                        if (origin != null && origin.containsKey(unit.variantId())) {
+                            int[] originStats = origin.get(unit.variantId());
+                            originStats[0] = Math.max(0, originStats[0] - 1);
+                            if (originStats[0] == 0) origin.remove(unit.variantId());
+                        }
+                        break;
+                    }
+                }
+
+                return Flux.fromIterable(moves)
+                        .concatMap(move -> database.sql("""
+                                UPDATE variant_stock_unit
+                                SET batch_id = :batchId, unit_number = :unitNumber
+                                WHERE id = :unitId
+                                """)
+                                .bind("batchId", move.targetBatchId())
+                                .bind("unitNumber", move.unitNumber())
+                                .bind("unitId", move.unitId())
+                                .fetch().rowsUpdated())
+                        .then(database.sql("""
+                                DELETE FROM variant_stock_batch b
+                                WHERE b.product_id = :productId
+                                  AND b.batch_type = 'ORDER_RETURN'
+                                  AND NOT EXISTS (SELECT 1 FROM variant_stock_unit u WHERE u.batch_id = b.id)
+                                """).bind("productId", productId).fetch().rowsUpdated().then());
+            });
+        });
+    }
+
+    private record LooseUnitRef(Long unitId, Long batchId, Long variantId) {}
+    private record UnitReassignment(Long unitId, Long targetBatchId, int unitNumber) {}
 
     private record PresentationInfo(String boxMode, Integer totalUnits) {}
     private record BatchVariantOccupancy(Long batchId, Long variantId, int currentCount, int maxUnitNumber) {}
