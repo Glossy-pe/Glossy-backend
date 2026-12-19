@@ -1019,19 +1019,82 @@ public class ManagerStockHistoryService {
                         .map(removedBatches -> new OrderLinkResult(unlinked.intValue(), removedBatches.intValue())));
     }
 
+    private Mono<Void> syncAvailableUnitsWithVariantStock(Long productId) {
+        return variantRepository.findByProductId(productId)
+                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
+                .concatMap(variant -> database.sql("""
+                        SELECT COUNT(*) AS available
+                        FROM variant_stock_unit u
+                        JOIN variant_stock_batch b ON b.id = u.batch_id
+                        WHERE b.product_id = :productId
+                          AND u.variant_id = :variantId
+                          AND u.order_item_id IS NULL
+                          AND NOT u.manually_removed
+                        """)
+                        .bind("productId", productId)
+                        .bind("variantId", variant.getId())
+                        .map((row, meta) -> row.get("available", Long.class).intValue())
+                        .one()
+                        .flatMap(available -> {
+                            int expected = Math.max(0, variant.getStock());
+                            int excess = available - expected;
+                            if (excess > 0) {
+                                // Elimina unidades fantasma sobrantes priorizando las que no tienen eventos (saldo previo duplicado)
+                                return database.sql("""
+                                        WITH to_delete AS (
+                                            SELECT u.id
+                                            FROM variant_stock_unit u
+                                            JOIN variant_stock_batch b ON b.id = u.batch_id
+                                            WHERE b.product_id = :productId
+                                              AND u.variant_id = :variantId
+                                              AND u.order_item_id IS NULL
+                                              AND NOT u.manually_removed
+                                            ORDER BY
+                                              CASE WHEN EXISTS (
+                                                  SELECT 1 FROM variant_stock_unit_event e WHERE e.unit_id = u.id
+                                              ) THEN 1 ELSE 0 END ASC,
+                                              u.id DESC
+                                            LIMIT :excess
+                                        )
+                                        DELETE FROM variant_stock_unit u
+                                        USING to_delete
+                                        WHERE u.id = to_delete.id
+                                        """)
+                                        .bind("productId", productId)
+                                        .bind("variantId", variant.getId())
+                                        .bind("excess", excess)
+                                        .fetch().rowsUpdated().then();
+                            }
+                            if (excess < 0) {
+                                return receiveIntoExistingBoxes(productId, null, LocalDateTime.now(),
+                                        "Unidades ajustadas para coincidir con el stock actual",
+                                        Map.of(variant.getId(), -excess));
+                            }
+                            return Mono.empty();
+                        }))
+                .then(database.sql("""
+                        DELETE FROM variant_stock_batch b
+                        WHERE b.product_id = :productId
+                          AND NOT EXISTS (SELECT 1 FROM variant_stock_unit u WHERE u.batch_id = b.id)
+                        """).bind("productId", productId).fetch().rowsUpdated().then());
+    }
+
     @Transactional
     public Mono<OrderLinkResult> linkUnlinkedOrdersToBoxes(Long productId) {
-        Mono<Integer> activeVariantCountMono = variantRepository.findByProductId(productId)
-                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
-                .count()
-                .map(c -> Math.max(1, c.intValue()));
+        return syncAvailableUnitsWithVariantStock(productId)
+                .then(Mono.defer(() -> {
+                    Mono<Integer> activeVariantCountMono = variantRepository.findByProductId(productId)
+                            .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
+                            .count()
+                            .map(c -> Math.max(1, c.intValue()));
 
-        return Mono.zip(
-                presentationRepository.findByProductId(productId)
-                        .map(bp -> new PresentationInfo(bp.getBoxMode() == null ? "MIXED_TONES" : bp.getBoxMode(), bp.getTotalUnits()))
-                        .defaultIfEmpty(new PresentationInfo("MIXED_TONES", 0)),
-                activeVariantCountMono
-        ).flatMap(tuple -> {
+                    return Mono.zip(
+                            presentationRepository.findByProductId(productId)
+                                    .map(bp -> new PresentationInfo(bp.getBoxMode() == null ? "MIXED_TONES" : bp.getBoxMode(), bp.getTotalUnits()))
+                                    .defaultIfEmpty(new PresentationInfo("MIXED_TONES", 0)),
+                            activeVariantCountMono
+                    );
+                })).flatMap(tuple -> {
             PresentationInfo presentation = tuple.getT1();
             int activeVariants = tuple.getT2();
             int totalUnits = presentation.totalUnits() == null ? 0 : presentation.totalUnits();
