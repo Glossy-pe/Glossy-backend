@@ -998,6 +998,243 @@ public class ManagerStockHistoryService {
         });
     }
 
+    @Transactional
+    public Mono<OrderLinkResult> unlinkOrdersFromBoxes(Long productId) {
+        return database.sql("""
+                DELETE FROM variant_stock_unit u
+                USING variant_stock_batch b
+                WHERE u.batch_id = b.id
+                  AND b.product_id = :productId
+                  AND u.order_item_id IS NOT NULL
+                """)
+                .bind("productId", productId)
+                .fetch().rowsUpdated()
+                .flatMap(unlinked -> database.sql("""
+                        DELETE FROM variant_stock_batch b
+                        WHERE b.product_id = :productId
+                          AND NOT EXISTS (SELECT 1 FROM variant_stock_unit u WHERE u.batch_id = b.id)
+                        """)
+                        .bind("productId", productId)
+                        .fetch().rowsUpdated()
+                        .map(removedBatches -> new OrderLinkResult(unlinked.intValue(), removedBatches.intValue())));
+    }
+
+    @Transactional
+    public Mono<OrderLinkResult> linkUnlinkedOrdersToBoxes(Long productId) {
+        Mono<Integer> activeVariantCountMono = variantRepository.findByProductId(productId)
+                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
+                .count()
+                .map(c -> Math.max(1, c.intValue()));
+
+        return Mono.zip(
+                presentationRepository.findByProductId(productId)
+                        .map(bp -> new PresentationInfo(bp.getBoxMode() == null ? "MIXED_TONES" : bp.getBoxMode(), bp.getTotalUnits()))
+                        .defaultIfEmpty(new PresentationInfo("MIXED_TONES", 0)),
+                activeVariantCountMono
+        ).flatMap(tuple -> {
+            PresentationInfo presentation = tuple.getT1();
+            int activeVariants = tuple.getT2();
+            int totalUnits = presentation.totalUnits() == null ? 0 : presentation.totalUnits();
+            if (totalUnits <= 0) {
+                return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                        "Primero configura la capacidad del box para poder vincular órdenes."));
+            }
+            int maxPerVariant = "SINGLE_TONE".equals(presentation.boxMode())
+                    ? totalUnits
+                    : Math.max(1, totalUnits / activeVariants);
+
+            Mono<List<UnlinkedOrderItemRow>> unlinkedMono = database.sql("""
+                    SELECT oi.id AS order_item_id,
+                           oi.product_variant_id AS variant_id,
+                           oi.quantity - COALESCE(linked.cnt, 0) AS missing_qty,
+                           o.id AS order_id,
+                           o.order_code,
+                           o.customer_name,
+                           o.created_at AS order_date
+                    FROM order_item oi
+                    JOIN product_variant pv ON pv.id = oi.product_variant_id
+                    JOIN orders o ON o.id = oi.order_id
+                    LEFT JOIN order_status os ON os.id = o.order_status_id
+                    LEFT JOIN (
+                        SELECT order_item_id, COUNT(*) AS cnt
+                        FROM variant_stock_unit
+                        WHERE order_item_id IS NOT NULL
+                        GROUP BY order_item_id
+                    ) linked ON linked.order_item_id = oi.id
+                    WHERE pv.product_id = :productId
+                      AND COALESCE(UPPER(os.code), '') NOT IN ('CANCELLED', 'QUOTE')
+                      AND oi.quantity > COALESCE(linked.cnt, 0)
+                    ORDER BY o.created_at ASC NULLS LAST, oi.id ASC
+                    """)
+                    .bind("productId", productId)
+                    .map((row, meta) -> new UnlinkedOrderItemRow(
+                            row.get("order_item_id", Long.class),
+                            row.get("variant_id", Long.class),
+                            row.get("missing_qty", Integer.class),
+                            row.get("order_id", Long.class),
+                            row.get("order_code", String.class),
+                            row.get("customer_name", String.class),
+                            row.get("order_date", LocalDateTime.class)))
+                    .all().collectList();
+
+            Mono<List<BatchVariantOccupancy>> batchesMono = database.sql("""
+                    SELECT b.id AS batch_id,
+                           u.variant_id,
+                           COUNT(u.id) AS current_count,
+                           COALESCE(MAX(u.unit_number), 0) AS max_unit_number
+                    FROM variant_stock_batch b
+                    LEFT JOIN variant_stock_unit u ON u.batch_id = b.id
+                    WHERE b.product_id = :productId
+                      AND b.batch_type IN ('BOX', 'UNITS', 'MANUAL_IN', 'ORDER_RETURN')
+                    GROUP BY b.id, u.variant_id, b.received_at
+                    ORDER BY b.received_at ASC NULLS LAST, b.id ASC
+                    """)
+                    .bind("productId", productId)
+                    .map((row, meta) -> new BatchVariantOccupancy(
+                            row.get("batch_id", Long.class),
+                            row.get("variant_id", Long.class),
+                            row.get("current_count", Long.class).intValue(),
+                            row.get("max_unit_number", Integer.class)))
+                    .all().collectList();
+
+            return Mono.zip(unlinkedMono, batchesMono).flatMap(data -> {
+                List<UnlinkedOrderItemRow> unlinkedRows = data.getT1();
+                if (unlinkedRows.isEmpty()) return Mono.just(new OrderLinkResult(0, 0));
+
+                Map<Long, Map<Long, int[]>> existingBatches = new LinkedHashMap<>();
+                for (BatchVariantOccupancy row : data.getT2()) {
+                    Map<Long, int[]> perVariant = existingBatches.computeIfAbsent(row.batchId(), k -> new LinkedHashMap<>());
+                    if (row.variantId() != null) {
+                        perVariant.put(row.variantId(), new int[]{row.currentCount(), row.maxUnitNumber()});
+                    }
+                }
+
+                List<LinkedUnitInsert> existingInserts = new ArrayList<>();
+                List<Map<Long, int[]>> overflowBatches = new ArrayList<>();
+                List<List<LinkedUnitInsert>> overflowInserts = new ArrayList<>();
+
+                for (UnlinkedOrderItemRow item : unlinkedRows) {
+                    int qty = item.missingQty() == null ? 0 : item.missingQty();
+                    for (int k = 0; k < qty; k++) {
+                        boolean placed = false;
+                        for (Map.Entry<Long, Map<Long, int[]>> entry : existingBatches.entrySet()) {
+                            Map<Long, int[]> perVariant = entry.getValue();
+                            if ("SINGLE_TONE".equals(presentation.boxMode())
+                                    && !perVariant.isEmpty()
+                                    && !perVariant.containsKey(item.variantId())) {
+                                continue;
+                            }
+                            int[] stats = perVariant.getOrDefault(item.variantId(), new int[]{0, 0});
+                            if (stats[0] >= maxPerVariant) continue;
+                            int nextNum = stats[1] + 1;
+                            existingInserts.add(new LinkedUnitInsert(
+                                    entry.getKey(), item.variantId(), nextNum, item.orderItemId(),
+                                    item.orderId(), item.orderCode(), item.customerName(), item.orderDate()));
+                            perVariant.put(item.variantId(), new int[]{stats[0] + 1, nextNum});
+                            placed = true;
+                            break;
+                        }
+                        if (placed) continue;
+
+                        // No cupo en ningún box existente -> acomodar en box parcial adicional
+                        int overflowIdx = -1;
+                        for (int i = 0; i < overflowBatches.size(); i++) {
+                            Map<Long, int[]> perVariant = overflowBatches.get(i);
+                            if ("SINGLE_TONE".equals(presentation.boxMode())
+                                    && !perVariant.isEmpty()
+                                    && !perVariant.containsKey(item.variantId())) {
+                                continue;
+                            }
+                            int[] stats = perVariant.getOrDefault(item.variantId(), new int[]{0, 0});
+                            if (stats[0] < maxPerVariant) {
+                                overflowIdx = i;
+                                break;
+                            }
+                        }
+                        if (overflowIdx == -1) {
+                            overflowIdx = overflowBatches.size();
+                            overflowBatches.add(new LinkedHashMap<>());
+                            overflowInserts.add(new ArrayList<>());
+                        }
+                        Map<Long, int[]> targetMap = overflowBatches.get(overflowIdx);
+                        int[] stats = targetMap.getOrDefault(item.variantId(), new int[]{0, 0});
+                        int nextNum = stats[1] + 1;
+                        overflowInserts.get(overflowIdx).add(new LinkedUnitInsert(
+                                null, item.variantId(), nextNum, item.orderItemId(),
+                                item.orderId(), item.orderCode(), item.customerName(), item.orderDate()));
+                        targetMap.put(item.variantId(), new int[]{stats[0] + 1, nextNum});
+                    }
+                }
+
+                Mono<Void> insertExistingMono = Flux.fromIterable(existingInserts)
+                        .concatMap(this::insertLinkedOrderUnit)
+                        .then();
+
+                Mono<Void> insertOverflowMono = Flux.fromIterable(overflowInserts)
+                        .concatMap(units -> {
+                            LocalDateTime batchDate = units.stream()
+                                    .map(LinkedUnitInsert::orderDate)
+                                    .filter(java.util.Objects::nonNull)
+                                    .min(LocalDateTime::compareTo)
+                                    .orElse(LocalDateTime.now());
+                            return database.sql("""
+                                    INSERT INTO variant_stock_batch(product_id, batch_type, box_mode, received_at, notes)
+                                    VALUES (:productId, 'UNITS', :boxMode, :receivedAt, :notes)
+                                    RETURNING id
+                                    """)
+                                    .bind("productId", productId)
+                                    .bind("boxMode", presentation.boxMode())
+                                    .bind("receivedAt", batchDate)
+                                    .bind("notes", "Box parcial de órdenes vinculadas")
+                                    .map((row, meta) -> row.get("id", Long.class))
+                                    .one()
+                                    .flatMap(newBatchId -> Flux.fromIterable(units)
+                                            .concatMap(u -> insertLinkedOrderUnit(new LinkedUnitInsert(
+                                                    newBatchId, u.variantId(), u.unitNumber(), u.orderItemId(),
+                                                    u.orderId(), u.orderCode(), u.customerName(), u.orderDate())))
+                                            .then());
+                        })
+                        .then();
+
+                int totalLinked = existingInserts.size() + overflowInserts.stream().mapToInt(List::size).sum();
+                int createdBatches = overflowInserts.size();
+                return insertExistingMono
+                        .then(insertOverflowMono)
+                        .thenReturn(new OrderLinkResult(totalLinked, createdBatches));
+            });
+        });
+    }
+
+    private Mono<Void> insertLinkedOrderUnit(LinkedUnitInsert u) {
+        LocalDateTime eventAt = u.orderDate() != null ? u.orderDate() : LocalDateTime.now();
+        DatabaseClient.GenericExecuteSpec spec = database.sql("""
+                WITH inserted AS (
+                    INSERT INTO variant_stock_unit(batch_id, variant_id, unit_number, order_item_id)
+                    VALUES (:batchId, :variantId, :unitNumber, :orderItemId)
+                    RETURNING id
+                )
+                INSERT INTO variant_stock_unit_event(unit_id, event_type, event_at, order_id, order_code, customer_name, note)
+                SELECT id, 'RESERVED', :eventAt, :orderId, :orderCode, :customerName,
+                       'Orden histórica vinculada al box'
+                FROM inserted
+                """)
+                .bind("batchId", u.batchId())
+                .bind("variantId", u.variantId())
+                .bind("unitNumber", u.unitNumber())
+                .bind("orderItemId", u.orderItemId())
+                .bind("eventAt", eventAt);
+        spec = nullable(spec, "orderId", u.orderId(), Long.class);
+        spec = nullable(spec, "orderCode", u.orderCode(), String.class);
+        spec = nullable(spec, "customerName", u.customerName(), String.class);
+        return spec.fetch().rowsUpdated().then();
+    }
+
+    public record OrderLinkResult(int unitsCount, int batchesCount) {}
+    private record UnlinkedOrderItemRow(Long orderItemId, Long variantId, Integer missingQty, Long orderId,
+                                        String orderCode, String customerName, LocalDateTime orderDate) {}
+    private record LinkedUnitInsert(Long batchId, Long variantId, int unitNumber, Long orderItemId,
+                                    Long orderId, String orderCode, String customerName, LocalDateTime orderDate) {}
+
     private record LooseUnitRef(Long unitId, Long batchId, Long variantId) {}
     private record UnitReassignment(Long unitId, Long targetBatchId, int unitNumber) {}
 

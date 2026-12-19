@@ -67,6 +67,16 @@ public class ManagerVariantController {
         return managerStockHistoryService.deleteUnit(productId, unitId);
     }
 
+    @PostMapping("/stock-history/{productId}/link-orders")
+    public Mono<ManagerStockHistoryService.OrderLinkResult> linkOrdersToBoxes(@PathVariable Long productId) {
+        return managerStockHistoryService.linkUnlinkedOrdersToBoxes(productId);
+    }
+
+    @PostMapping("/stock-history/{productId}/unlink-orders")
+    public Mono<ManagerStockHistoryService.OrderLinkResult> unlinkOrdersFromBoxes(@PathVariable Long productId) {
+        return managerStockHistoryService.unlinkOrdersFromBoxes(productId);
+    }
+
     @PostMapping("/bulk")
     public Flux<ManagerVariantResponse> createBulk(@RequestBody ManagerVariantBulkRequest request) {
         return managerVariantService.createBulk(request);
