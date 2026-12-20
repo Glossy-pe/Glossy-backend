@@ -5,6 +5,7 @@ import com.example.dto.manager.response.order.ManagerOrderCalendarResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponse;
 import com.example.dto.manager.response.order.ManagerOrderStockCheckResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseStructured;
+import com.example.dto.manager.response.order_status.ManagerOrderStatusResponse;
 import com.example.entity.Order;
 import com.example.entity.OrderStatus;
 import com.example.exception.InsufficientStockException;
@@ -16,11 +17,13 @@ import com.example.repository.OrderStatusRepository;
 import com.example.repository.VariantRepository;
 import com.example.service.manager.variant.ManagerVariantService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -49,6 +52,9 @@ public class ManagerOrderService {
     @Autowired
     private ManagerOrderMapper managerOrderMapper;
 
+    @Autowired
+    private DatabaseClient databaseClient;
+
 //    public Mono<PageResponse<ManagerOrderResponse>> getAllOrders(
 //            String name,
 //            Pageable pageable
@@ -72,10 +78,135 @@ public class ManagerOrderService {
 //    }
 
     public Flux<ManagerOrderResponse> search(String q, Long excludeOrderId, int limit) {
+        return search(q, excludeOrderId, null, null, limit);
+    }
+
+    public Flux<ManagerOrderResponse> search(
+            String q,
+            Long excludeOrderId,
+            Long preferredCustomerId,
+            String preferredCustomerName,
+            int limit
+    ) {
         String normalized = (q == null || q.isBlank()) ? null : q.trim();
+        String cleanPreferredName = (preferredCustomerName == null || preferredCustomerName.isBlank())
+                ? null
+                : preferredCustomerName.trim().toLowerCase();
+        String compactPreferredName = cleanPreferredName != null ? cleanPreferredName.replace(" ", "") : null;
         int safeLimit = Math.min(Math.max(limit, 1), 30);
-        return orderRepository.searchOrders(normalized, excludeOrderId, safeLimit)
-                .map(managerOrderMapper::toResponse);
+
+        StringBuilder where = new StringBuilder(" WHERE 1=1 ");
+        if (excludeOrderId != null) {
+            where.append(" AND o.id <> :excludeOrderId ");
+        }
+        if (normalized != null) {
+            where.append("""
+                     AND (
+                         CAST(o.id AS TEXT) LIKE :qLike
+                         OR LOWER(COALESCE(o.order_code, '')) LIKE :qLike
+                         OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE :qCompactLike
+                         OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE :qCompactLike
+                         OR LOWER(REPLACE(COALESCE(o.dni, ''), ' ', '')) LIKE :qCompactLike
+                     )
+                    """);
+        }
+
+        // Prioridad: 1) Mismo cliente (por ID o nombre exacto), 2) Coincidencia parcial de nombre, 3) Otras órdenes
+        StringBuilder priorityExpr = new StringBuilder("CASE ");
+        if (preferredCustomerId != null && compactPreferredName != null) {
+            priorityExpr.append("""
+                    WHEN o.customer_id = :preferredCustomerId
+                      OR LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) = :preferredNameCompact THEN 0
+                    WHEN LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE :preferredNameLike
+                      OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE :preferredNameLike THEN 1
+                    """);
+        } else if (preferredCustomerId != null) {
+            priorityExpr.append(" WHEN o.customer_id = :preferredCustomerId THEN 0 ");
+        } else if (compactPreferredName != null) {
+            priorityExpr.append("""
+                    WHEN LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) = :preferredNameCompact THEN 0
+                    WHEN LOWER(REPLACE(COALESCE(o.customer_name, ''), ' ', '')) LIKE :preferredNameLike
+                      OR LOWER(REPLACE(COALESCE(o.customer_alias, ''), ' ', '')) LIKE :preferredNameLike THEN 1
+                    """);
+        }
+        priorityExpr.append(" ELSE 2 END ");
+
+        String sql = """
+                SELECT
+                    o.id,
+                    o.customer_id,
+                    o.customer_name,
+                    o.customer_alias,
+                    o.customer_address,
+                    o.size,
+                    o.dni,
+                    o.shipper,
+                    o.description,
+                    o.order_code,
+                    o.order_status_id,
+                    o.cost_total,
+                    o.total,
+                    o.public_token,
+                    o.expires_at,
+                    o.scheduled_send_at,
+                    o.created_at,
+                    o.updated_at,
+                    os.code AS status_code,
+                    os.description AS status_description,
+                    os.hex_color AS status_hex_color,
+                    os.reserves_stock AS status_reserves_stock
+                FROM orders o
+                LEFT JOIN order_status os ON os.id = o.order_status_id
+                """ + where + " ORDER BY " + priorityExpr + " ASC, o.created_at DESC NULLS LAST, o.id DESC LIMIT :limit ";
+
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql(sql).bind("limit", safeLimit);
+        if (excludeOrderId != null) {
+            spec = spec.bind("excludeOrderId", excludeOrderId);
+        }
+        if (normalized != null) {
+            spec = spec.bind("qLike", "%" + normalized.toLowerCase() + "%")
+                    .bind("qCompactLike", "%" + normalized.replace(" ", "").toLowerCase() + "%");
+        }
+        if (preferredCustomerId != null) {
+            spec = spec.bind("preferredCustomerId", preferredCustomerId);
+        }
+        if (compactPreferredName != null) {
+            spec = spec.bind("preferredNameCompact", compactPreferredName)
+                    .bind("preferredNameLike", "%" + compactPreferredName + "%");
+        }
+
+        return spec.map((row, meta) -> {
+            ManagerOrderResponse resp = new ManagerOrderResponse();
+            resp.setId(row.get("id", Long.class));
+            resp.setCustomerId(row.get("customer_id", Long.class));
+            resp.setCustomerName(row.get("customer_name", String.class));
+            resp.setCustomerAlias(row.get("customer_alias", String.class));
+            resp.setCustomerAddress(row.get("customer_address", String.class));
+            resp.setSize(row.get("size", String.class));
+            resp.setDni(row.get("dni", String.class));
+            resp.setShipper(row.get("shipper", String.class));
+            resp.setDescription(row.get("description", String.class));
+            resp.setOrderCode(row.get("order_code", String.class));
+            Long statusId = row.get("order_status_id", Long.class);
+            resp.setOrderStatusId(statusId);
+            resp.setCostTotal(row.get("cost_total", BigDecimal.class));
+            resp.setTotal(row.get("total", BigDecimal.class));
+            resp.setPublicToken(row.get("public_token", String.class));
+            resp.setExpiresAt(row.get("expires_at", LocalDateTime.class));
+            resp.setScheduledSendAt(row.get("scheduled_send_at", LocalDateTime.class));
+            resp.setCreatedAt(row.get("created_at", LocalDateTime.class));
+            resp.setUpdatedAt(row.get("updated_at", LocalDateTime.class));
+            if (statusId != null) {
+                ManagerOrderStatusResponse st = new ManagerOrderStatusResponse();
+                st.setId(statusId);
+                st.setCode(row.get("status_code", String.class));
+                st.setDescription(row.get("status_description", String.class));
+                st.setHexColor(row.get("status_hex_color", String.class));
+                st.setReservesStock(row.get("status_reserves_stock", Boolean.class));
+                resp.setOrderStatus(st);
+            }
+            return resp;
+        }).all();
     }
 
     public Mono<ManagerOrderResponse> getOrderById(Long id) {

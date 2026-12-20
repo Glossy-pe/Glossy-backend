@@ -102,8 +102,10 @@ public class ManagerOrderController {
     public Flux<ManagerOrderResponse> search(
             @RequestParam(required = false) String q,
             @RequestParam(required = false) Long excludeOrderId,
+            @RequestParam(required = false) Long customerId,
+            @RequestParam(required = false) String customerName,
             @RequestParam(defaultValue = "15") int limit) {
-        return managerOrderService.search(q, excludeOrderId, limit);
+        return managerOrderService.search(q, excludeOrderId, customerId, customerName, limit);
     }
 
     @GetMapping("/{id}")

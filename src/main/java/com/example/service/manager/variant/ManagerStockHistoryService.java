@@ -509,6 +509,7 @@ public class ManagerStockHistoryService {
                 row.setId(variant.getId());
                 row.setToneName(variant.getToneName());
                 row.setToneCode(variant.getToneCode());
+                row.setCost(variant.getCost());
                 row.setStock(variant.getStock());
                 row.setActive(variant.getActive());
                 row.setDeleted(variant.getDeleted());

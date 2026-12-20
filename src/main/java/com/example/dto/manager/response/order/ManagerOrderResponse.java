@@ -1,6 +1,7 @@
 package com.example.dto.manager.response.order;
 
 import com.example.dto.manager.response.auditable.AuditableResponse;
+import com.example.dto.manager.response.order_status.ManagerOrderStatusResponse;
 import lombok.Getter;
 import lombok.Setter;
 
@@ -29,6 +30,8 @@ public class ManagerOrderResponse extends AuditableResponse {
     private String orderCode;
 
     private Long orderStatusId;
+
+    private ManagerOrderStatusResponse orderStatus;
 
     private BigDecimal costTotal;
 
