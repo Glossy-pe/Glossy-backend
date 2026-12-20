@@ -54,15 +54,14 @@ public class GuestSitemapController {
                     xml.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
                     xml.append("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
 
-                    appendUrl(xml, siteUrl + "/guest/products", today, "daily", "1.0");
-                    appendUrl(xml, siteUrl + "/wholesaler/products", today, "daily", "0.8");
-                    appendUrl(xml, siteUrl + "/tracking-agencies", today, "monthly", "0.5");
-                    appendUrl(xml, siteUrl + "/makeup-test", today, "monthly", "0.6");
+                    appendUrl(xml, siteUrl + "/tienda", today, "daily", "1.0");
+                    appendUrl(xml, siteUrl + "/agencias", today, "monthly", "0.5");
+                    appendUrl(xml, siteUrl + "/contacto", today, "monthly", "0.5");
 
                     for (ProductUrlRow r : rows) {
                         String slug = toSlug(r.name(), r.id());
                         String lastMod = r.lastMod() != null ? r.lastMod().toLocalDate().toString() : today;
-                        appendUrl(xml, siteUrl + "/guest/products/" + slug, lastMod, "weekly", "0.9");
+                        appendUrl(xml, siteUrl + "/producto/" + slug, lastMod, "weekly", "0.9");
                     }
 
                     xml.append("</urlset>");

@@ -24,6 +24,7 @@ import com.example.repository.OrderStatusRepository;
 import com.example.repository.VariantRepository;
 import com.example.service.guest.product.GuestProductRestFullService;
 import com.example.service.guest.variant.GuestVariantRestFullService;
+import com.example.service.manager.sale.ManagerSaleTemplateService;
 import com.example.service.manager.variant.ManagerVariantRestFullService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Pageable;
@@ -63,6 +64,9 @@ public class GuestOrderRestFullService {
 
     @Autowired
     private GuestProductRestFullService guestProductRestFullService;
+
+    @Autowired
+    private ManagerSaleTemplateService saleTemplateService;
 
     public Mono<GuestOrderResponseFull> getOrderByIdFull(Long id) {
         return orderRepository.findById(id)
@@ -146,7 +150,8 @@ public class GuestOrderRestFullService {
                                 .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
                                 .switchIfEmpty(Mono.error(new ResponseStatusException(
                                         HttpStatus.BAD_REQUEST, "Variante no encontrada: " + reqItem.getProductVariantId())))
-                                .map(variant -> new ResolvedQuoteItem(variant, Math.min(reqItem.getQuantity(), 50), resolveEffectivePrice(variant)))
+                                .flatMap(variant -> resolveUnitPrice(variant, reqItem.getSaleTemplateId())
+                                        .map(price -> new ResolvedQuoteItem(variant, Math.min(reqItem.getQuantity(), 50), price)))
                         )
                         .collectList()
                         .flatMap(resolved -> {
@@ -195,6 +200,20 @@ public class GuestOrderRestFullService {
                                     });
                         })
         );
+    }
+
+    private Mono<BigDecimal> resolveUnitPrice(ProductVariant variant, Long saleTemplateId) {
+        BigDecimal standardPrice = resolveEffectivePrice(variant);
+        if (saleTemplateId == null) {
+            return Mono.just(standardPrice);
+        }
+        return saleTemplateService.getByProductId(variant.getProductId())
+                .filter(tpl -> saleTemplateId.equals(tpl.getId()) && Boolean.TRUE.equals(tpl.getActive()))
+                .filter(tpl -> tpl.getItems() != null && tpl.getItems().stream()
+                        .anyMatch(item -> variant.getId().equals(item.getVariantId())))
+                .next()
+                .map(tpl -> tpl.getUnitPrice() != null ? tpl.getUnitPrice().setScale(2, RoundingMode.HALF_UP) : standardPrice)
+                .defaultIfEmpty(standardPrice);
     }
 
     private BigDecimal resolveEffectivePrice(ProductVariant variant) {

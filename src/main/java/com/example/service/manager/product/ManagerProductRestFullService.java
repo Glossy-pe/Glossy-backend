@@ -64,7 +64,7 @@ public class ManagerProductRestFullService {
     private DatabaseClient databaseClient;
 
     public Mono<PageResponse<ManagerProductSummaryResponse>> getProductSummaries(
-            int page, int size, Long categoryId, String query, String sort, Boolean missingBoxConfig) {
+            int page, int size, Long categoryId, String query, String sort, Boolean missingBoxConfig, String templateFilter) {
         int safePage = Math.max(page, 0);
         int safeSize = Math.min(Math.max(size, 1), 60);
         long offset = (long) safePage * safeSize;
@@ -84,6 +84,11 @@ public class ManagerProductRestFullService {
                            AND bp.cost_per_box IS NOT NULL
                      )
                     """);
+        }
+        if ("with".equalsIgnoreCase(templateFilter)) {
+            where.append(" AND EXISTS (SELECT 1 FROM sale_template st WHERE st.product_id = p.id) ");
+        } else if ("without".equalsIgnoreCase(templateFilter)) {
+            where.append(" AND NOT EXISTS (SELECT 1 FROM sale_template st WHERE st.product_id = p.id) ");
         }
         if (hasQuery) {
             where.append("""
