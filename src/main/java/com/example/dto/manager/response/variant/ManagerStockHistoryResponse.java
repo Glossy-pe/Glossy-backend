@@ -24,6 +24,7 @@ public class ManagerStockHistoryResponse {
         private Long id;
         private String toneName;
         private String toneCode;
+        private BigDecimal cost;
         private Integer stock;
         private Boolean active;
         private Boolean deleted;

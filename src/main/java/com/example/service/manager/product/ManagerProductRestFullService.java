@@ -64,7 +64,7 @@ public class ManagerProductRestFullService {
     private DatabaseClient databaseClient;
 
     public Mono<PageResponse<ManagerProductSummaryResponse>> getProductSummaries(
-            int page, int size, Long categoryId, String query, String sort) {
+            int page, int size, Long categoryId, String query, String sort, Boolean missingBoxConfig) {
         int safePage = Math.max(page, 0);
         int safeSize = Math.min(Math.max(size, 1), 60);
         long offset = (long) safePage * safeSize;
@@ -74,6 +74,16 @@ public class ManagerProductRestFullService {
         StringBuilder where = new StringBuilder(" WHERE COALESCE(p.deleted, false) = false ");
         if (categoryId != null) {
             where.append(" AND p.category_id = :categoryId ");
+        }
+        if (Boolean.TRUE.equals(missingBoxConfig)) {
+            where.append("""
+                     AND NOT EXISTS (
+                         SELECT 1 FROM box_presentation bp
+                         WHERE bp.product_id = p.id
+                           AND bp.total_units IS NOT NULL AND bp.total_units > 0
+                           AND bp.cost_per_box IS NOT NULL
+                     )
+                    """);
         }
         if (hasQuery) {
             where.append("""
