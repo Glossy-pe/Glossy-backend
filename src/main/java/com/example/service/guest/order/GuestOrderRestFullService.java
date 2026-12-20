@@ -1,10 +1,16 @@
 package com.example.service.guest.order;
 
 import com.example.dto.admin.response.page.PageResponse;
+import com.example.dto.guest.request.order.GuestQuoteOrderRequest;
 import com.example.dto.guest.response.order.GuestOrderResponseFull;
+import com.example.dto.guest.response.order.GuestQuoteOrderResponse;
 import com.example.dto.guest.response.order_item.GuestOrderItemResponseFull;
 import com.example.dto.manager.response.order.ManagerOrderResponseFull;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseFull;
+import com.example.entity.Order;
+import com.example.entity.OrderItem;
+import com.example.entity.OrderStatus;
+import com.example.entity.ProductVariant;
 import com.example.exception.ResourceNotFoundException;
 import com.example.mapper.guest.GuestOrderItemMapper;
 import com.example.mapper.guest.GuestOrderMapper;
@@ -15,17 +21,25 @@ import com.example.mapper.manager.ManagerOrderStatusMapper;
 import com.example.repository.OrderItemRepository;
 import com.example.repository.OrderRepository;
 import com.example.repository.OrderStatusRepository;
+import com.example.repository.VariantRepository;
 import com.example.service.guest.product.GuestProductRestFullService;
 import com.example.service.guest.variant.GuestVariantRestFullService;
 import com.example.service.manager.variant.ManagerVariantRestFullService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 @Service
 public class GuestOrderRestFullService {
@@ -36,6 +50,8 @@ public class GuestOrderRestFullService {
     private OrderItemRepository orderItemRepository;
     @Autowired
     private OrderStatusRepository orderStatusRepository;
+    @Autowired
+    private VariantRepository variantRepository;
     @Autowired
     private GuestOrderMapper managerOrderMapper;
     @Autowired
@@ -104,4 +120,98 @@ public class GuestOrderRestFullService {
                     return getOrderByIdFull(order.getId());
                 });
     }
+
+    @Transactional
+    public Mono<GuestQuoteOrderResponse> createQuoteOrder(GuestQuoteOrderRequest request) {
+        if (request == null || request.getItems() == null || request.getItems().isEmpty()) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "El carrito está vacío."));
+        }
+
+        List<GuestQuoteOrderRequest.Item> validItems = request.getItems().stream()
+                .filter(i -> i != null && i.getProductVariantId() != null && i.getQuantity() != null && i.getQuantity() > 0)
+                .toList();
+        if (validItems.isEmpty()) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "No hay artículos válidos para cotizar."));
+        }
+
+        Mono<OrderStatus> quoteStatusMono = orderStatusRepository.findByCode("QUOTE")
+                .switchIfEmpty(orderStatusRepository.findAll()
+                        .filter(s -> Boolean.FALSE.equals(s.getReservesStock()))
+                        .next())
+                .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se encontró el estado QUOTE.")));
+
+        return quoteStatusMono.flatMap(quoteStatus ->
+                Flux.fromIterable(validItems)
+                        .concatMap(reqItem -> variantRepository.findById(reqItem.getProductVariantId())
+                                .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
+                                .switchIfEmpty(Mono.error(new ResponseStatusException(
+                                        HttpStatus.BAD_REQUEST, "Variante no encontrada: " + reqItem.getProductVariantId())))
+                                .map(variant -> new ResolvedQuoteItem(variant, Math.min(reqItem.getQuantity(), 50), resolveEffectivePrice(variant)))
+                        )
+                        .collectList()
+                        .flatMap(resolved -> {
+                            BigDecimal total = BigDecimal.ZERO;
+                            BigDecimal costTotal = BigDecimal.ZERO;
+                            for (ResolvedQuoteItem r : resolved) {
+                                BigDecimal qty = BigDecimal.valueOf(r.quantity());
+                                total = total.add(r.unitPrice().multiply(qty));
+                                BigDecimal unitCost = r.variant().getCost() != null ? r.variant().getCost() : BigDecimal.ZERO;
+                                costTotal = costTotal.add(unitCost.multiply(qty));
+                            }
+
+                            Order order = new Order();
+                            order.setCustomerName("Cliente Web");
+                            order.setOrderCode("ORD-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
+                            order.setPublicToken(UUID.randomUUID().toString());
+                            order.setOrderStatusId(quoteStatus.getId());
+                            order.setTotal(total);
+                            order.setCostTotal(costTotal);
+                            order.setExpiresAt(LocalDateTime.now().plusDays(30));
+
+                            return orderRepository.save(order)
+                                    .flatMap(savedOrder -> {
+                                        List<OrderItem> toSave = new ArrayList<>();
+                                        for (ResolvedQuoteItem r : resolved) {
+                                            for (int u = 0; u < r.quantity(); u++) {
+                                                OrderItem item = new OrderItem();
+                                                item.setOrderId(savedOrder.getId());
+                                                item.setProductVariantId(r.variant().getId());
+                                                item.setQuantity(1);
+                                                item.setUnitPrice(r.unitPrice());
+                                                item.setAmountPaid(BigDecimal.ZERO);
+                                                item.setIsPaid(false);
+                                                item.setIsPacked(false);
+                                                toSave.add(item);
+                                            }
+                                        }
+                                        return orderItemRepository.saveAll(toSave)
+                                                .then(Mono.just(GuestQuoteOrderResponse.builder()
+                                                        .id(savedOrder.getId())
+                                                        .orderCode(savedOrder.getOrderCode())
+                                                        .publicToken(savedOrder.getPublicToken())
+                                                        .total(savedOrder.getTotal())
+                                                        .expiresAt(savedOrder.getExpiresAt())
+                                                        .build()));
+                                    });
+                        })
+        );
+    }
+
+    private BigDecimal resolveEffectivePrice(ProductVariant variant) {
+        BigDecimal base = variant.getPrice() != null ? variant.getPrice() : BigDecimal.ZERO;
+        BigDecimal pct = variant.getDiscountPercent();
+        if (pct == null || pct.compareTo(BigDecimal.ZERO) <= 0) {
+            return base;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        boolean afterStart = variant.getDiscountStartAt() == null || !now.isBefore(variant.getDiscountStartAt());
+        boolean beforeEnd = variant.getDiscountEndAt() == null || !now.isAfter(variant.getDiscountEndAt());
+        if (!afterStart || !beforeEnd) {
+            return base;
+        }
+        BigDecimal multiplier = BigDecimal.ONE.subtract(pct.divide(BigDecimal.valueOf(100), 6, RoundingMode.HALF_UP));
+        return base.multiply(multiplier).setScale(2, RoundingMode.HALF_UP).max(BigDecimal.ZERO);
+    }
+
+    private record ResolvedQuoteItem(ProductVariant variant, int quantity, BigDecimal unitPrice) {}
 }

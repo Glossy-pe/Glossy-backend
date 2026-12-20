@@ -9,6 +9,7 @@ import com.example.dto.manager.response.order.ManagerOrderCalendarResponse;
 import com.example.dto.manager.response.order.ManagerOrderHistoryEventResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponse;
 import com.example.dto.manager.response.order.ManagerOrderResponseFull;
+import com.example.dto.manager.response.order.ManagerOrderSummaryResponse;
 import com.example.dto.manager.response.order.ManagerOrderStockCheckResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponse;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseStructured;
@@ -68,6 +69,26 @@ public class ManagerOrderController {
             @RequestParam(defaultValue = "10") int size) {
 
         return managerOrderRestFullService.getAllOrdersFull(
+                name,
+                variantId,
+                orderStatusId,
+                isPaid,
+                isPacked,
+                PageRequest.of(page, size)
+        );
+    }
+
+    @GetMapping("/summary")
+    public Mono<PageResponse<ManagerOrderSummaryResponse>> getAllSummary(
+            @RequestParam(required = false) String name,
+            @RequestParam(required = false) Long variantId,
+            @RequestParam(required = false) Long orderStatusId,
+            @RequestParam(required = false) Boolean isPaid,
+            @RequestParam(required = false) Boolean isPacked,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size) {
+
+        return managerOrderRestFullService.getAllOrderSummaries(
                 name,
                 variantId,
                 orderStatusId,
