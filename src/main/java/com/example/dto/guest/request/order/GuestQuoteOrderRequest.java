@@ -12,5 +12,6 @@ public class GuestQuoteOrderRequest {
     public static class Item {
         private Long productVariantId;
         private Integer quantity;
+        private Long saleTemplateId;
     }
 }

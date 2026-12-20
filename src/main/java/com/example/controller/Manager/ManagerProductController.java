@@ -62,8 +62,9 @@ public class ManagerProductController {
             @RequestParam(required = false) Long categoryId,
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String sort,
-            @RequestParam(required = false) Boolean missingBoxConfig) {
-        return managerProductRestFullService.getProductSummaries(page, size, categoryId, q, sort, missingBoxConfig);
+            @RequestParam(required = false) Boolean missingBoxConfig,
+            @RequestParam(required = false) String templateFilter) {
+        return managerProductRestFullService.getProductSummaries(page, size, categoryId, q, sort, missingBoxConfig, templateFilter);
     }
 
     @GetMapping("/{id}")

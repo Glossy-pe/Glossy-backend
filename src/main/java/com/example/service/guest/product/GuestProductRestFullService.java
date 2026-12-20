@@ -69,17 +69,7 @@ public class GuestProductRestFullService {
 
     public Mono<GuestProductResponseFull> getProductByIdFull(Long id) {
         return productRepository.findById(id)
-                .flatMap(product ->
-                        Mono.zip(
-                                resolveImages(product.getId()),
-                                resolveVariants(product.getId())
-                        ).map(tuple -> {
-                            GuestProductResponseFull response = productMapper.toResponseFull(product);
-                            response.setImages(tuple.getT1());
-                            response.setVariants(tuple.getT2());
-                            return response;
-                        })
-                );
+                .flatMap(this::toWholesaleResponse);
     }
 
     public Mono<PageResponse<GuestProductResponseFull>> getAllProductsFull(
