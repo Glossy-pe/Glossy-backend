@@ -19,10 +19,13 @@ import com.example.service.manager.product.ManagerProductFacetService;
 import com.example.service.review.ProductReviewService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Pageable;
+import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +63,9 @@ public class GuestProductRestFullService {
     private GuestVariantMapper variantMapper;
     @Autowired
     private GuestVariantImageMapper variantImageMapper;
+
+    @Autowired
+    private DatabaseClient databaseClient;
 
     public Mono<GuestProductResponseFull> getProductByIdFull(Long id) {
         return productRepository.findById(id)
@@ -161,8 +167,12 @@ public class GuestProductRestFullService {
                             all.sort("price_desc".equals(sort) ? byPrice.reversed() : byPrice);
                         } else if ("oldest".equals(sort)) {
                             all.sort(byId);
-                        } else {
+                        } else if ("newest".equals(sort)) {
                             all.sort(byId.reversed());
+                        } else {
+                            String daySeed = LocalDate.now(ZoneId.of("America/Lima")).toString();
+                            all.sort(Comparator.comparingDouble((GuestProductResponseFull p) -> recommendedScore(p, daySeed)).reversed()
+                                    .thenComparing(byId.reversed()));
                         }
                         int start = Math.min((int) pageable.getOffset(), all.size());
                         int end = Math.min(start + pageable.getPageSize(), all.size());
@@ -190,8 +200,13 @@ public class GuestProductRestFullService {
     }
 
     private Flux<Product> resolveProductsFlux(Long categoryId, String sort, int limit, long offset) {
+        String normalizedSort = (sort == null || sort.isBlank()) ? "recommended" : sort;
+        if ("recommended".equals(normalizedSort)) {
+            return findVisibleForGuestRecommended(categoryId, limit, offset);
+        }
+
         if (categoryId != null) {
-            return switch (sort != null ? sort : "") {
+            return switch (normalizedSort) {
                 case "newest"     -> productRepository.findAllVisibleForGuestByCategoryOrderByNewest(categoryId, limit, offset);
                 case "oldest"     -> productRepository.findAllVisibleForGuestByCategoryOrderByOldest(categoryId, limit, offset);
                 case "price_asc"  -> productRepository.findAllVisibleForGuestByCategoryOrderByPriceAsc(categoryId, limit, offset);
@@ -199,7 +214,7 @@ public class GuestProductRestFullService {
                 default           -> productRepository.findAllVisibleForGuestByCategory(categoryId, limit, offset);
             };
         } else {
-            return switch (sort != null ? sort : "") {
+            return switch (normalizedSort) {
                 case "newest"     -> productRepository.findAllVisibleForGuestOrderByNewest(limit, offset);
                 case "oldest"     -> productRepository.findAllVisibleForGuestOrderByOldest(limit, offset);
                 case "price_asc"  -> productRepository.findAllVisibleForGuestOrderByPriceAsc(limit, offset);
@@ -207,6 +222,76 @@ public class GuestProductRestFullService {
                 default           -> productRepository.findAllVisibleForGuest(limit, offset);
             };
         }
+    }
+
+    private Flux<Product> findVisibleForGuestRecommended(Long categoryId, int limit, long offset) {
+        String daySeed = LocalDate.now(ZoneId.of("America/Lima")).toString();
+        String categoryWhere = (categoryId != null) ? " AND p.category_id = :categoryId " : "";
+
+        String sql = """
+                SELECT p.id
+                FROM product p
+                INNER JOIN (
+                    SELECT
+                        pv.product_id,
+                        COUNT(*) FILTER (WHERE pv.stock > 0) AS in_stock_variants,
+                        BOOL_OR(
+                            COALESCE(pv.discount_percent, 0) > 0
+                            AND (pv.discount_start_at IS NULL OR pv.discount_start_at <= NOW())
+                            AND (pv.discount_end_at IS NULL OR pv.discount_end_at >= NOW())
+                        ) AS has_discount
+                    FROM product_variant pv
+                    WHERE COALESCE(pv.deleted, false) = false
+                    GROUP BY pv.product_id
+                    HAVING COUNT(*) FILTER (WHERE pv.stock > 0) > 0
+                ) st ON st.product_id = p.id
+                LEFT JOIN (
+                    SELECT pv.product_id, COUNT(oi.id) AS order_count
+                    FROM order_item oi
+                    INNER JOIN product_variant pv ON pv.id = oi.product_variant_id
+                    GROUP BY pv.product_id
+                ) sales ON sales.product_id = p.id
+                WHERE p.active = true
+                  AND COALESCE(p.deleted, false) = false
+                """ + categoryWhere + """
+                ORDER BY (
+                    ((ABS(HASHTEXT(CONCAT(p.id, '-', :daySeed))) % 1000)::double precision / 1000.0) * 0.70
+                    + LN(1 + COALESCE(sales.order_count, 0)) * 0.18
+                    + CASE WHEN st.in_stock_variants >= 3 THEN 0.12 ELSE 0.04 END
+                    + CASE WHEN st.has_discount THEN 0.18 ELSE 0.0 END
+                ) DESC, p.id DESC
+                LIMIT :limit OFFSET :offset
+                """;
+
+        DatabaseClient.GenericExecuteSpec spec = databaseClient.sql(sql)
+                .bind("daySeed", daySeed)
+                .bind("limit", limit)
+                .bind("offset", offset);
+        if (categoryId != null) {
+            spec = spec.bind("categoryId", categoryId);
+        }
+
+        return spec.map((row, meta) -> row.get("id", Long.class))
+                .all()
+                .collectList()
+                .flatMapMany(ids -> {
+                    if (ids.isEmpty()) return Flux.empty();
+                    return productRepository.findAllByIdIn(ids)
+                            .collectMap(Product::getId)
+                            .flatMapMany(byId -> Flux.fromIterable(ids)
+                                    .mapNotNull(byId::get));
+                });
+    }
+
+    private double recommendedScore(GuestProductResponseFull product, String daySeed) {
+        long hash = Math.abs((product.getId() + "-" + daySeed).hashCode());
+        double randomFactor = (hash % 1000) / 1000.0;
+        long inStockVariants = product.getVariants() == null ? 0 : product.getVariants().stream()
+                .filter(v -> v.getStock() > 0)
+                .count();
+        boolean hasDiscount = product.getVariants() != null && product.getVariants().stream()
+                .anyMatch(v -> v.getDiscountPercent() != null && v.getDiscountPercent().compareTo(java.math.BigDecimal.ZERO) > 0);
+        return randomFactor * 0.72 + (inStockVariants >= 3 ? 0.14 : 0.04) + (hasDiscount ? 0.18 : 0.0);
     }
 
     public Mono<GuestProductResponseFull> getById(Long productId) {

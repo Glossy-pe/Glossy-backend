@@ -44,6 +44,7 @@ public class CloudflareStorageService {
                             .bucket(bucket)
                             .key(key)
                             .contentType(contentType)
+                            .cacheControl("public, max-age=31536000, immutable")
                             .build();
 
                     return Mono.fromFuture(

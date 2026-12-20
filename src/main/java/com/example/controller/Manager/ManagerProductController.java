@@ -14,8 +14,12 @@ import org.springframework.web.bind.annotation.*;
 import com.example.dto.admin.response.page.PageResponse;
 import com.example.dto.manager.request.product.ManagerProductRequest;
 import com.example.dto.manager.request.product.ManagerInitialProductSetupRequest;
+import com.example.dto.manager.response.product.ManagerProductPickerResponse;
 import com.example.dto.manager.response.product.ManagerProductResponse;
 import com.example.dto.manager.response.product.ManagerProductResponseFull;
+import com.example.dto.manager.response.product.ManagerProductSummaryResponse;
+import java.util.List;
+import java.util.Map;
 import com.example.service.manager.product.ManagerProductRestFullService;
 import com.example.service.manager.product.ManagerProductService;
 import com.example.service.manager.product.ManagerInitialProductSetupService;
@@ -49,6 +53,16 @@ public class ManagerProductController {
             @RequestParam(required = false) String sort) {
         return managerProductRestFullService.getAllProductsFull(
                 PageRequest.of(page, size), categoryId, sort);
+    }
+
+    @GetMapping("/summary")
+    public Mono<PageResponse<ManagerProductSummaryResponse>> getSummaries(
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "12") int size,
+            @RequestParam(required = false) Long categoryId,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String sort) {
+        return managerProductRestFullService.getProductSummaries(page, size, categoryId, q, sort);
     }
 
     @GetMapping("/{id}")
@@ -104,5 +118,19 @@ public class ManagerProductController {
             @RequestParam(required = false) Long brandId,
             @RequestParam(defaultValue = "8") int limit) {
         return managerProductRestFullService.getRecentOrderedProductsFull(brandId, limit);
+    }
+
+    @GetMapping("/picker")
+    public Mono<List<ManagerProductPickerResponse>> searchForPicker(
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) Long brandId,
+            @RequestParam(defaultValue = "8") int limit) {
+        return managerProductRestFullService.searchProductsForPicker(q, brandId, limit);
+    }
+
+    @GetMapping("/variants/batch")
+    public Mono<Map<Long, List<ManagerProductPickerResponse.VariantOption>>> getVariantsBatch(
+            @RequestParam List<Long> productIds) {
+        return managerProductRestFullService.getVariantsByProductIdsBatch(productIds);
     }
 }
