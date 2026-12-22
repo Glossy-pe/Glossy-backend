@@ -8,6 +8,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.Objects;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -864,6 +865,87 @@ public class ManagerStockHistoryService {
     }
 
     @Transactional
+    public Mono<BulkDeleteBatchesResult> deleteBatchesBulk(Long productId, List<Long> batchIds) {
+        if (batchIds == null || batchIds.isEmpty()) {
+            return Mono.just(new BulkDeleteBatchesResult(0, 0));
+        }
+        List<Long> distinctIds = batchIds.stream().filter(Objects::nonNull).distinct().toList();
+        java.util.concurrent.atomic.AtomicInteger deleted = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger skipped = new java.util.concurrent.atomic.AtomicInteger(0);
+        return Flux.fromIterable(distinctIds)
+                .concatMap(batchId -> deleteBatch(productId, batchId)
+                        .doOnSuccess(v -> deleted.incrementAndGet())
+                        .onErrorResume(ResponseStatusException.class, e -> {
+                            skipped.incrementAndGet();
+                            return Mono.empty();
+                        }))
+                .then(Mono.fromSupplier(() -> new BulkDeleteBatchesResult(deleted.get(), skipped.get())));
+    }
+
+    @Transactional
+    public Mono<BulkDeleteUnitsResult> deleteUnitsBulk(
+            Long productId,
+            List<Long> unitIds,
+            Map<Long, Integer> quantitiesByVariant) {
+        java.util.concurrent.atomic.AtomicInteger deleted = new java.util.concurrent.atomic.AtomicInteger(0);
+        java.util.concurrent.atomic.AtomicInteger skipped = new java.util.concurrent.atomic.AtomicInteger(0);
+
+        Mono<Void> byUnitIds = (unitIds == null || unitIds.isEmpty())
+                ? Mono.empty()
+                : Flux.fromIterable(unitIds.stream().filter(Objects::nonNull).distinct().toList())
+                        .concatMap(unitId -> deleteUnit(productId, unitId)
+                                .doOnSuccess(v -> deleted.incrementAndGet())
+                                .onErrorResume(ResponseStatusException.class, e -> {
+                                    skipped.incrementAndGet();
+                                    return Mono.empty();
+                                }))
+                        .then();
+
+        Mono<Void> byQuantities = (quantitiesByVariant == null || quantitiesByVariant.isEmpty())
+                ? Mono.empty()
+                : Flux.fromIterable(quantitiesByVariant.entrySet())
+                        .filter(e -> e.getKey() != null && e.getValue() != null && e.getValue() > 0)
+                        .concatMap(entry -> {
+                            Long variantId = entry.getKey();
+                            int requested = entry.getValue();
+                            return database.sql("""
+                                    SELECT u.id
+                                    FROM variant_stock_unit u
+                                    JOIN variant_stock_batch b ON b.id = u.batch_id
+                                    WHERE b.product_id = :productId
+                                      AND u.variant_id = :variantId
+                                      AND u.order_item_id IS NULL
+                                      AND NOT u.manually_removed
+                                    ORDER BY b.received_at DESC, u.id DESC
+                                    LIMIT :limit
+                                    """)
+                                    .bind("productId", productId)
+                                    .bind("variantId", variantId)
+                                    .bind("limit", requested)
+                                    .map((row, meta) -> row.get("id", Long.class))
+                                    .all()
+                                    .collectList()
+                                    .flatMap(foundIds -> {
+                                        int missing = Math.max(0, requested - foundIds.size());
+                                        skipped.addAndGet(missing);
+                                        return Flux.fromIterable(foundIds)
+                                                .concatMap(uid -> deleteUnit(productId, uid)
+                                                        .doOnSuccess(v -> deleted.incrementAndGet())
+                                                        .onErrorResume(ResponseStatusException.class, e -> {
+                                                            skipped.incrementAndGet();
+                                                            return Mono.empty();
+                                                        }))
+                                                .then();
+                                    });
+                        })
+                        .then();
+
+        return byUnitIds
+                .then(byQuantities)
+                .then(Mono.fromSupplier(() -> new BulkDeleteUnitsResult(deleted.get(), skipped.get())));
+    }
+
+    @Transactional
     public Mono<Void> consolidateUntrackedReturnBatches() {
         return database.sql("SELECT DISTINCT product_id FROM variant_stock_batch WHERE batch_type = 'ORDER_RETURN'")
                 .map((row, meta) -> row.get("product_id", Long.class))
@@ -1201,6 +1283,8 @@ public class ManagerStockHistoryService {
     }
 
     public record OrderLinkResult(int unitsCount, int batchesCount) {}
+    public record BulkDeleteBatchesResult(int deletedBatches, int skippedBatches) {}
+    public record BulkDeleteUnitsResult(int deletedUnits, int skippedUnits) {}
     private record UnlinkedOrderItemRow(Long orderItemId, Long variantId, Integer missingQty, Long orderId,
                                         String orderCode, String customerName, LocalDateTime orderDate) {}
     private record PlannedBoxUnit(Long variantId, int unitNumber, Long orderItemId,
