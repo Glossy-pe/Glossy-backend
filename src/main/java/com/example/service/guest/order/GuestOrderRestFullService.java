@@ -7,6 +7,7 @@ import com.example.dto.guest.response.order.GuestQuoteOrderResponse;
 import com.example.dto.guest.response.order_item.GuestOrderItemResponseFull;
 import com.example.dto.manager.response.order.ManagerOrderResponseFull;
 import com.example.dto.manager.response.order_item.ManagerOrderItemResponseFull;
+import com.example.entity.Customer;
 import com.example.entity.Order;
 import com.example.entity.OrderItem;
 import com.example.entity.OrderStatus;
@@ -18,6 +19,7 @@ import com.example.mapper.guest.GuestOrderStatusMapper;
 import com.example.mapper.manager.ManagerOrderItemMapper;
 import com.example.mapper.manager.ManagerOrderMapper;
 import com.example.mapper.manager.ManagerOrderStatusMapper;
+import com.example.repository.CustomerRepository;
 import com.example.repository.OrderItemRepository;
 import com.example.repository.OrderRepository;
 import com.example.repository.OrderStatusRepository;
@@ -39,12 +41,18 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
 public class GuestOrderRestFullService {
 
+    @Autowired
+    private CustomerRepository customerRepository;
     @Autowired
     private OrderRepository orderRepository;
     @Autowired
@@ -71,38 +79,66 @@ public class GuestOrderRestFullService {
     public Mono<GuestOrderResponseFull> getOrderByIdFull(Long id) {
         return orderRepository.findById(id)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("Order not found with id: " + id)))
-                .flatMap(order ->
-                        orderItemRepository.findByOrderId(order.getId())
-                                .flatMap(item -> {
-                                    GuestOrderItemResponseFull itemFull = managerOrderItemMapper.toResponseFull(item);
-                                    return managerVariantRestFullService.getById(item.getProductVariantId())
-                                            .flatMap(variant -> {
-                                                itemFull.setVariant(variant);
-                                                return guestProductRestFullService.getById(variant.getProductId())
-                                                        .doOnNext(itemFull::setProduct)
-                                                        .onErrorResume(e -> Mono.empty())
-                                                        .thenReturn(itemFull);
-                                            })
-                                            .onErrorResume(e -> Mono.empty())
-                                            .thenReturn(itemFull);
-                                })
-                                .collectList()
-                                .flatMap(items -> {
-                                    GuestOrderResponseFull response = managerOrderMapper.toResponseFull(order);
-                                    response.setItems(items);
-                                    response.setTotal(calculateTotal(items));
+                .flatMap(this::buildFullOrder);
+    }
 
-                                    if (order.getOrderStatusId() == null) {
-                                        response.setOrderStatus(null);
-                                        return Mono.just(response);
-                                    }
+    public Mono<List<GuestOrderResponseFull>> getOrdersForGuestAccount(String username, String email) {
+        String normUser = (username == null || username.isBlank()) ? null : username.trim();
+        String normEmail = (email == null || email.isBlank()) ? null : email.trim();
+        if (normUser == null && normEmail == null) {
+            return Mono.just(List.of());
+        }
+        return customerRepository.findByGuestAccount(normUser, normEmail)
+                .flatMap(customer -> orderRepository.findByCustomerIdOrderByIdDesc(customer.getId()))
+                .collectList()
+                .flatMap(rawOrders -> {
+                    Map<Long, Order> unique = new LinkedHashMap<>();
+                    rawOrders.stream()
+                            .sorted(Comparator.comparing(Order::getId, Comparator.nullsLast(Comparator.reverseOrder())))
+                            .forEach(o -> unique.putIfAbsent(o.getId(), o));
+                    return Flux.fromIterable(unique.values())
+                            .flatMapSequential(this::buildFullOrder)
+                            .collectList();
+                });
+    }
 
-                                    return orderStatusRepository.findById(order.getOrderStatusId())
-                                            .map(managerOrderStatusMapper::toResponse)
-                                            .doOnNext(response::setOrderStatus)
-                                            .thenReturn(response);
-                                })
-                );
+    private Mono<GuestOrderResponseFull> buildFullOrder(Order order) {
+        return orderItemRepository.findByOrderId(order.getId())
+                .flatMap(item -> {
+                    GuestOrderItemResponseFull itemFull = managerOrderItemMapper.toResponseFull(item);
+                    return managerVariantRestFullService.getById(item.getProductVariantId())
+                            .flatMap(variant -> {
+                                itemFull.setVariant(variant);
+                                return guestProductRestFullService.getById(variant.getProductId())
+                                        .doOnNext(itemFull::setProduct)
+                                        .onErrorResume(e -> Mono.empty())
+                                        .thenReturn(itemFull);
+                            })
+                            .onErrorResume(e -> Mono.empty())
+                            .thenReturn(itemFull);
+                })
+                .collectList()
+                .flatMap(items -> {
+                    GuestOrderResponseFull response = managerOrderMapper.toResponseFull(order);
+                    response.setItems(items);
+                    BigDecimal total = calculateTotal(items);
+                    response.setTotal(total);
+                    BigDecimal paidAmount = items.stream()
+                            .map(i -> i.getAmountPaid() != null ? i.getAmountPaid() : BigDecimal.ZERO)
+                            .reduce(BigDecimal.ZERO, BigDecimal::add);
+                    response.setPaid(!items.isEmpty() && total.compareTo(BigDecimal.ZERO) > 0 && paidAmount.compareTo(total) >= 0);
+                    response.setPacked(!items.isEmpty() && items.stream().allMatch(i -> Boolean.TRUE.equals(i.getIsPacked())));
+
+                    if (order.getOrderStatusId() == null) {
+                        response.setOrderStatus(null);
+                        return Mono.just(response);
+                    }
+
+                    return orderStatusRepository.findById(order.getOrderStatusId())
+                            .map(managerOrderStatusMapper::toResponse)
+                            .doOnNext(response::setOrderStatus)
+                            .thenReturn(response);
+                });
     }
 
 
@@ -127,6 +163,15 @@ public class GuestOrderRestFullService {
 
     @Transactional
     public Mono<GuestQuoteOrderResponse> createQuoteOrder(GuestQuoteOrderRequest request) {
+        return createQuoteOrder(request, null, null);
+    }
+
+    @Transactional
+    public Mono<GuestQuoteOrderResponse> createQuoteOrder(
+            GuestQuoteOrderRequest request,
+            String guestUsername,
+            String guestEmail
+    ) {
         if (request == null || request.getItems() == null || request.getItems().isEmpty()) {
             return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "El carrito está vacío."));
         }
@@ -144,8 +189,14 @@ public class GuestOrderRestFullService {
                         .next())
                 .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se encontró el estado QUOTE.")));
 
-        return quoteStatusMono.flatMap(quoteStatus ->
-                Flux.fromIterable(validItems)
+        Mono<Optional<Customer>> linkedCustomerMono = ((guestUsername != null && !guestUsername.isBlank()) || (guestEmail != null && !guestEmail.isBlank()))
+                ? customerRepository.findByGuestAccount(guestUsername, guestEmail).next().map(Optional::of).defaultIfEmpty(Optional.empty())
+                : Mono.just(Optional.empty());
+
+        return Mono.zip(quoteStatusMono, linkedCustomerMono).flatMap(tuple -> {
+                OrderStatus quoteStatus = tuple.getT1();
+                Optional<Customer> linkedCustomer = tuple.getT2();
+                return Flux.fromIterable(validItems)
                         .concatMap(reqItem -> variantRepository.findById(reqItem.getProductVariantId())
                                 .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
                                 .switchIfEmpty(Mono.error(new ResponseStatusException(
@@ -165,7 +216,16 @@ public class GuestOrderRestFullService {
                             }
 
                             Order order = new Order();
-                            order.setCustomerName("Cliente Web");
+                            if (linkedCustomer.isPresent()) {
+                                Customer c = linkedCustomer.get();
+                                order.setCustomerId(c.getId());
+                                order.setCustomerName(c.getName() != null && !c.getName().isBlank() ? c.getName() : "Cliente Web");
+                                order.setCustomerAlias(c.getAlias());
+                                order.setCustomerAddress(c.getAddress());
+                                order.setDni(c.getDni());
+                            } else {
+                                order.setCustomerName("Cliente Web");
+                            }
                             order.setOrderCode("ORD-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase());
                             order.setPublicToken(UUID.randomUUID().toString());
                             order.setOrderStatusId(quoteStatus.getId());
@@ -198,8 +258,8 @@ public class GuestOrderRestFullService {
                                                         .expiresAt(savedOrder.getExpiresAt())
                                                         .build()));
                                     });
-                        })
-        );
+                        });
+        });
     }
 
     private Mono<BigDecimal> resolveUnitPrice(ProductVariant variant, Long saleTemplateId) {

@@ -14,7 +14,9 @@ public interface CustomerRepository extends ReactiveCrudRepository<Customer, Lon
         WHERE (:q IS NULL OR :q = ''
                OR LOWER(REPLACE(COALESCE(c.name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
                OR LOWER(REPLACE(COALESCE(c.alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
-               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%')))
+               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
+               OR LOWER(COALESCE(c.guest_account_email, '')) LIKE LOWER(CONCAT('%', :q, '%'))
+               OR LOWER(COALESCE(c.guest_account_username, '')) LIKE LOWER(CONCAT('%', :q, '%')))
         ORDER BY c.id DESC
         LIMIT :size OFFSET :offset
     """)
@@ -29,7 +31,9 @@ public interface CustomerRepository extends ReactiveCrudRepository<Customer, Lon
         WHERE (:q IS NULL OR :q = ''
                OR LOWER(REPLACE(COALESCE(c.name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
                OR LOWER(REPLACE(COALESCE(c.alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
-               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%')))
+               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
+               OR LOWER(COALESCE(c.guest_account_email, '')) LIKE LOWER(CONCAT('%', :q, '%'))
+               OR LOWER(COALESCE(c.guest_account_username, '')) LIKE LOWER(CONCAT('%', :q, '%')))
     """)
     Mono<Long> countBy(@Param("q") String q);
 
@@ -38,7 +42,9 @@ public interface CustomerRepository extends ReactiveCrudRepository<Customer, Lon
         WHERE (:q IS NULL OR :q = ''
                OR LOWER(REPLACE(COALESCE(c.name, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
                OR LOWER(REPLACE(COALESCE(c.alias, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
-               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%')))
+               OR LOWER(REPLACE(COALESCE(c.dni, ''), ' ', '')) LIKE LOWER(CONCAT('%', REPLACE(:q, ' ', ''), '%'))
+               OR LOWER(COALESCE(c.guest_account_email, '')) LIKE LOWER(CONCAT('%', :q, '%'))
+               OR LOWER(COALESCE(c.guest_account_username, '')) LIKE LOWER(CONCAT('%', :q, '%')))
         ORDER BY c.name ASC
         LIMIT :limit
     """)
@@ -46,4 +52,22 @@ public interface CustomerRepository extends ReactiveCrudRepository<Customer, Lon
             @Param("q") String q,
             @Param("limit") int limit
     );
+
+    @Query("""
+        SELECT c.* FROM customer c
+        WHERE (:username IS NOT NULL AND :username <> '' AND LOWER(c.guest_account_username) = LOWER(:username))
+           OR (:email IS NOT NULL AND :email <> '' AND LOWER(c.guest_account_email) = LOWER(:email))
+        ORDER BY c.id ASC
+    """)
+    Flux<Customer> findByGuestAccount(
+            @Param("username") String username,
+            @Param("email") String email
+    );
+
+    @Query("""
+        SELECT c.* FROM customer c
+        WHERE LOWER(c.guest_account_username) = LOWER(:username)
+        LIMIT 1
+    """)
+    Mono<Customer> findFirstByGuestAccountUsername(@Param("username") String username);
 }

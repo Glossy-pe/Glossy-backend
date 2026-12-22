@@ -24,4 +24,8 @@ public class Customer extends Auditable {
     private String address;
 
     private String dni;
+
+    private String guestAccountUsername;
+
+    private String guestAccountEmail;
 }
