@@ -62,9 +62,26 @@ public class ManagerVariantController {
         return managerStockHistoryService.deleteBatch(productId, batchId);
     }
 
+    @PostMapping("/stock-history/{productId}/batches/bulk-delete")
+    public Mono<ManagerStockHistoryService.BulkDeleteBatchesResult> bulkDeleteStockBatches(
+            @PathVariable Long productId,
+            @RequestBody BulkDeleteBatchesRequest request) {
+        return managerStockHistoryService.deleteBatchesBulk(productId, request != null ? request.batchIds() : null);
+    }
+
     @DeleteMapping("/stock-history/{productId}/units/{unitId}")
     public Mono<Void> deleteStockUnit(@PathVariable Long productId, @PathVariable Long unitId) {
         return managerStockHistoryService.deleteUnit(productId, unitId);
+    }
+
+    @PostMapping("/stock-history/{productId}/units/bulk-delete")
+    public Mono<ManagerStockHistoryService.BulkDeleteUnitsResult> bulkDeleteStockUnits(
+            @PathVariable Long productId,
+            @RequestBody BulkDeleteUnitsRequest request) {
+        return managerStockHistoryService.deleteUnitsBulk(
+                productId,
+                request != null ? request.unitIds() : null,
+                request != null ? request.quantitiesByVariant() : null);
     }
 
     @PostMapping("/stock-history/{productId}/link-orders")
@@ -116,4 +133,11 @@ public class ManagerVariantController {
     public Mono<Void> delete(@PathVariable Long id) {
         return managerVariantService.delete(id);
     }
+
+    public record BulkDeleteBatchesRequest(java.util.List<Long> batchIds) {}
+
+    public record BulkDeleteUnitsRequest(
+            java.util.List<Long> unitIds,
+            java.util.Map<Long, Integer> quantitiesByVariant
+    ) {}
 }
