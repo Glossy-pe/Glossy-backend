@@ -18,5 +18,9 @@ public class ManagerCustomerResponse extends AuditableResponse {
 
     private String dni;
 
+    private String guestAccountUsername;
+
+    private String guestAccountEmail;
+
     private Long ordersCount;
 }

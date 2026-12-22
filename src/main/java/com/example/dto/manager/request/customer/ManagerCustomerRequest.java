@@ -16,4 +16,8 @@ public class ManagerCustomerRequest {
     private String address;
 
     private String dni;
+
+    private String guestAccountUsername;
+
+    private String guestAccountEmail;
 }

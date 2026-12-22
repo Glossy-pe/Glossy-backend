@@ -12,7 +12,9 @@ import com.example.repository.OrderRepository;
 import com.example.service.manager.order.ManagerOrderRestFullService;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.Pageable;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -71,8 +73,11 @@ public class ManagerCustomerService {
 
     public Mono<ManagerCustomerResponse> create(ManagerCustomerRequest request) {
         normalizeRequest(request);
-        Customer entity = managerCustomerMapper.toEntity(request);
-        return customerRepository.save(entity)
+        return validateGuestAccountAvailable(request.getGuestAccountUsername(), null)
+                .then(Mono.defer(() -> {
+                    Customer entity = managerCustomerMapper.toEntity(request);
+                    return customerRepository.save(entity);
+                }))
                 .map(saved -> {
                     ManagerCustomerResponse resp = managerCustomerMapper.toResponse(saved);
                     resp.setOrdersCount(0L);
@@ -84,10 +89,11 @@ public class ManagerCustomerService {
         normalizeRequest(request);
         return customerRepository.findById(id)
                 .switchIfEmpty(Mono.error(new ResourceNotFoundException("Customer not found with id: " + id)))
-                .flatMap(customer -> {
-                    managerCustomerMapper.updateEntity(request, customer);
-                    return customerRepository.save(customer);
-                })
+                .flatMap(customer -> validateGuestAccountAvailable(request.getGuestAccountUsername(), id)
+                        .then(Mono.defer(() -> {
+                            managerCustomerMapper.updateEntity(request, customer);
+                            return customerRepository.save(customer);
+                        })))
                 .flatMap(saved ->
                         orderRepository.countByCustomerId(saved.getId())
                                 .map(count -> {
@@ -104,10 +110,37 @@ public class ManagerCustomerService {
                 .flatMap(customer -> customerRepository.deleteById(id));
     }
 
+    private Mono<Void> validateGuestAccountAvailable(String guestAccountUsername, Long currentCustomerId) {
+        if (guestAccountUsername == null || guestAccountUsername.isBlank()) {
+            return Mono.empty();
+        }
+        return customerRepository.findFirstByGuestAccountUsername(guestAccountUsername)
+                .flatMap(existing -> {
+                    if (currentCustomerId != null && currentCustomerId.equals(existing.getId())) {
+                        return Mono.empty();
+                    }
+                    return Mono.error(new ResponseStatusException(
+                            HttpStatus.CONFLICT,
+                            "Esta cuenta guest ya está asociada al cliente \"" + existing.getName() + "\" (#" + existing.getId() + ")."
+                    ));
+                });
+    }
+
     private void normalizeRequest(ManagerCustomerRequest request) {
         if (request.getName() != null) request.setName(request.getName().trim());
         if (request.getAlias() != null) request.setAlias(request.getAlias().trim());
         if (request.getAddress() != null) request.setAddress(request.getAddress().trim());
         if (request.getDni() != null) request.setDni(request.getDni().trim());
+        if (request.getGuestAccountUsername() != null) {
+            String v = request.getGuestAccountUsername().trim();
+            request.setGuestAccountUsername(v.isEmpty() ? null : v);
+        }
+        if (request.getGuestAccountEmail() != null) {
+            String v = request.getGuestAccountEmail().trim();
+            request.setGuestAccountEmail(v.isEmpty() ? null : v);
+        }
+        if (request.getGuestAccountUsername() == null) {
+            request.setGuestAccountEmail(null);
+        }
     }
 }

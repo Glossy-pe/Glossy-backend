@@ -22,6 +22,8 @@ public class GuestOrderItemResponseFull {
 
     private BigDecimal unitPrice;
 
+    private Boolean isPacked;
+
     private GuestProductResponseFull product;
 
     private GuestVariantResponseFull variant;
