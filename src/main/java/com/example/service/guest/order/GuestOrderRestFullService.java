@@ -213,60 +213,84 @@ public class GuestOrderRestFullService {
                                 .filter(v -> !Boolean.TRUE.equals(v.getDeleted()))
                                 .switchIfEmpty(Mono.error(new ResponseStatusException(
                                         HttpStatus.BAD_REQUEST, "Variante no encontrada: " + reqItem.getProductVariantId())))
-                                .flatMap(variant -> resolveUnitPrice(variant, reqItem.getSaleTemplateId(), autoPercent)
-                                        .map(price -> new ResolvedQuoteItem(variant, Math.min(reqItem.getQuantity(), 50), price)))
+                                .flatMap(variant -> resolveQuotePricing(variant, reqItem.getSaleTemplateId(), autoPercent)
+                                        .map(pricing -> new ResolvedQuoteItem(
+                                                variant,
+                                                Math.min(reqItem.getQuantity(), 50),
+                                                pricing.basePrice(),
+                                                pricing.autoPrice(),
+                                                pricing.templateApplied())))
                         )
                         .collectList()
                         .flatMap(resolved -> {
-                            BigDecimal preCouponTotal = BigDecimal.ZERO;
                             BigDecimal costTotal = BigDecimal.ZERO;
+                            BigDecimal eligibleBaseSubtotal = BigDecimal.ZERO;
+                            BigDecimal eligibleAutoSubtotal = BigDecimal.ZERO;
                             for (ResolvedQuoteItem r : resolved) {
                                 BigDecimal qty = BigDecimal.valueOf(r.quantity());
-                                preCouponTotal = preCouponTotal.add(r.unitPrice().multiply(qty));
                                 BigDecimal unitCost = r.variant().getCost() != null ? r.variant().getCost() : BigDecimal.ZERO;
                                 costTotal = costTotal.add(unitCost.multiply(qty));
+                                if (!r.templateApplied()) {
+                                    eligibleBaseSubtotal = eligibleBaseSubtotal.add(r.basePrice().multiply(qty));
+                                    eligibleAutoSubtotal = eligibleAutoSubtotal.add(r.autoPrice().multiply(qty));
+                                }
                             }
 
                             String rawCoupon = request.getCouponCode();
                             Mono<Optional<DiscountCampaignService.CouponValidationResult>> couponMono =
                                     (rawCoupon != null && !rawCoupon.isBlank())
-                                            ? discountCampaignService.validateCoupon(rawCoupon, preCouponTotal).map(Optional::of)
+                                            ? discountCampaignService.validateCoupon(rawCoupon, eligibleBaseSubtotal).map(Optional::of)
                                             : Mono.just(Optional.empty());
 
-                            final BigDecimal finalPreCouponTotal = preCouponTotal;
                             final BigDecimal finalCostTotal = costTotal;
+                            final BigDecimal finalEligibleBaseSubtotal = eligibleBaseSubtotal;
+                            final BigDecimal finalEligibleAutoSubtotal = eligibleAutoSubtotal;
 
                             return couponMono.flatMap(couponOpt -> {
-                                List<OrderItem> draftItems = new ArrayList<>();
+                                List<OrderItem> eligibleBaseDraft = new ArrayList<>();
+                                List<OrderItem> eligibleAutoDraft = new ArrayList<>();
+                                List<OrderItem> templateDraft = new ArrayList<>();
+
                                 for (ResolvedQuoteItem r : resolved) {
                                     for (int u = 0; u < r.quantity(); u++) {
-                                        OrderItem item = new OrderItem();
-                                        item.setProductVariantId(r.variant().getId());
-                                        item.setQuantity(1);
-                                        item.setUnitPrice(r.unitPrice());
-                                        item.setAmountPaid(BigDecimal.ZERO);
-                                        item.setIsPaid(false);
-                                        item.setIsPacked(false);
-                                        draftItems.add(item);
+                                        if (r.templateApplied()) {
+                                            templateDraft.add(newDraftItem(r.variant().getId(), r.autoPrice()));
+                                        } else {
+                                            eligibleAutoDraft.add(newDraftItem(r.variant().getId(), r.autoPrice()));
+                                            eligibleBaseDraft.add(newDraftItem(r.variant().getId(), r.basePrice()));
+                                        }
                                     }
                                 }
 
-                                BigDecimal finalTotal = finalPreCouponTotal;
-                                if (couponOpt.isPresent()) {
+                                // No acumulable: comparamos (cupón sobre precio base original) vs (descuento automático sobre precio base)
+                                boolean couponWon = false;
+                                List<OrderItem> chosenEligibleItems = eligibleAutoDraft;
+                                if (couponOpt.isPresent() && !eligibleBaseDraft.isEmpty()) {
                                     DiscountCampaignService.CouponValidationResult coupon = couponOpt.get();
-                                    applyCouponToDraftItems(draftItems, finalPreCouponTotal, coupon.discountAmount());
-                                    finalTotal = draftItems.stream()
-                                            .map(OrderItem::getUnitPrice)
-                                            .reduce(BigDecimal.ZERO, BigDecimal::add)
-                                            .setScale(2, RoundingMode.HALF_UP);
+                                    applyCouponToDraftItems(eligibleBaseDraft, finalEligibleBaseSubtotal, coupon.discountAmount());
+                                    BigDecimal couponEligibleTotal = sumDraftItems(eligibleBaseDraft);
+                                    if (couponEligibleTotal.compareTo(finalEligibleAutoSubtotal) < 0) {
+                                        chosenEligibleItems = eligibleBaseDraft;
+                                        couponWon = true;
+                                    }
                                 }
 
+                                List<OrderItem> draftItems = new ArrayList<>(chosenEligibleItems.size() + templateDraft.size());
+                                draftItems.addAll(chosenEligibleItems);
+                                draftItems.addAll(templateDraft);
+
+                                BigDecimal finalTotal = sumDraftItems(draftItems);
+                                final boolean finalCouponWon = couponWon;
+
                                 List<String> notes = new ArrayList<>();
-                                autoDiscount.ifPresent(d -> notes.add(
-                                        ("WEB".equalsIgnoreCase(d.kind()) ? "Promo Web" : "Promo Global")
-                                                + ": " + d.name() + " (-" + d.percent().stripTrailingZeros().toPlainString() + "%)"));
-                                couponOpt.ifPresent(c -> notes.add(
-                                        "Cupón " + c.code() + " (-S/ " + c.discountAmount().setScale(2, RoundingMode.HALF_UP) + ")"));
+                                if (finalCouponWon && couponOpt.isPresent()) {
+                                    DiscountCampaignService.CouponValidationResult c = couponOpt.get();
+                                    notes.add("Cupón " + c.code() + " sobre precio base (-S/ " + c.discountAmount().setScale(2, RoundingMode.HALF_UP) + ")");
+                                } else if (autoDiscount.isPresent() && !eligibleAutoDraft.isEmpty()) {
+                                    DiscountCampaignService.ActiveAutoDiscount d = autoDiscount.get();
+                                    notes.add(("WEB".equalsIgnoreCase(d.kind()) ? "Promo Web" : "Promo Global")
+                                            + ": " + d.name() + " (-" + d.percent().stripTrailingZeros().toPlainString() + "%)");
+                                }
 
                                 Order order = new Order();
                                 if (linkedCustomer.isPresent()) {
@@ -292,9 +316,9 @@ public class GuestOrderRestFullService {
                                 return orderRepository.save(order)
                                         .flatMap(savedOrder -> {
                                             draftItems.forEach(item -> item.setOrderId(savedOrder.getId()));
-                                            Mono<Void> incrementCoupon = couponOpt
-                                                    .map(c -> discountCampaignService.incrementCouponUse(c.couponId()))
-                                                    .orElse(Mono.empty());
+                                            Mono<Void> incrementCoupon = (finalCouponWon && couponOpt.isPresent())
+                                                    ? discountCampaignService.incrementCouponUse(couponOpt.get().couponId())
+                                                    : Mono.empty();
                                             return orderItemRepository.saveAll(draftItems)
                                                     .then(incrementCoupon)
                                                     .then(Mono.just(GuestQuoteOrderResponse.builder()
@@ -308,6 +332,24 @@ public class GuestOrderRestFullService {
                             });
                         });
         });
+    }
+
+    private OrderItem newDraftItem(Long variantId, BigDecimal unitPrice) {
+        OrderItem item = new OrderItem();
+        item.setProductVariantId(variantId);
+        item.setQuantity(1);
+        item.setUnitPrice(unitPrice);
+        item.setAmountPaid(BigDecimal.ZERO);
+        item.setIsPaid(false);
+        item.setIsPacked(false);
+        return item;
+    }
+
+    private BigDecimal sumDraftItems(List<OrderItem> items) {
+        return items.stream()
+                .map(i -> i.getUnitPrice() != null ? i.getUnitPrice() : BigDecimal.ZERO)
+                .reduce(BigDecimal.ZERO, BigDecimal::add)
+                .setScale(2, RoundingMode.HALF_UP);
     }
 
     private void applyCouponToDraftItems(List<OrderItem> items, BigDecimal preTotal, BigDecimal discountAmount) {
@@ -333,18 +375,22 @@ public class GuestOrderRestFullService {
         }
     }
 
-    private Mono<BigDecimal> resolveUnitPrice(ProductVariant variant, Long saleTemplateId, BigDecimal autoWebPercent) {
-        BigDecimal standardPrice = resolveEffectivePrice(variant, autoWebPercent);
+    private Mono<ResolvedPricing> resolveQuotePricing(ProductVariant variant, Long saleTemplateId, BigDecimal autoWebPercent) {
+        BigDecimal basePrice = variant.getPrice() != null ? variant.getPrice().setScale(2, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+        BigDecimal autoPrice = resolveEffectivePrice(variant, autoWebPercent);
         if (saleTemplateId == null) {
-            return Mono.just(standardPrice);
+            return Mono.just(new ResolvedPricing(basePrice, autoPrice, false));
         }
         return saleTemplateService.getByProductId(variant.getProductId())
                 .filter(tpl -> saleTemplateId.equals(tpl.getId()) && Boolean.TRUE.equals(tpl.getActive()))
                 .filter(tpl -> tpl.getItems() != null && tpl.getItems().stream()
                         .anyMatch(item -> variant.getId().equals(item.getVariantId())))
                 .next()
-                .map(tpl -> tpl.getUnitPrice() != null ? tpl.getUnitPrice().setScale(2, RoundingMode.HALF_UP) : standardPrice)
-                .defaultIfEmpty(standardPrice);
+                .map(tpl -> new ResolvedPricing(
+                        basePrice,
+                        tpl.getUnitPrice() != null ? tpl.getUnitPrice().setScale(2, RoundingMode.HALF_UP) : autoPrice,
+                        true))
+                .defaultIfEmpty(new ResolvedPricing(basePrice, autoPrice, false));
     }
 
     private BigDecimal resolveEffectivePrice(ProductVariant variant, BigDecimal autoWebPercent) {
@@ -366,5 +412,6 @@ public class GuestOrderRestFullService {
         return base.multiply(multiplier).setScale(2, RoundingMode.HALF_UP).max(BigDecimal.ZERO);
     }
 
-    private record ResolvedQuoteItem(ProductVariant variant, int quantity, BigDecimal unitPrice) {}
+    private record ResolvedPricing(BigDecimal basePrice, BigDecimal autoPrice, boolean templateApplied) {}
+    private record ResolvedQuoteItem(ProductVariant variant, int quantity, BigDecimal basePrice, BigDecimal autoPrice, boolean templateApplied) {}
 }

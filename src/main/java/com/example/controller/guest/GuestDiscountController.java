@@ -24,7 +24,8 @@ public class GuestDiscountController {
                         "kind", d.kind(),
                         "percent", d.percent(),
                         "startsAt", d.startsAt() != null ? d.startsAt().toString() : "",
-                        "endsAt", d.endsAt() != null ? d.endsAt().toString() : ""
+                        "endsAt", d.endsAt() != null ? d.endsAt().toString() : "",
+                        "terms", d.terms() != null ? d.terms() : ""
                 ))
                 .defaultIfEmpty(Map.of("active", false));
     }

@@ -25,7 +25,7 @@ public class DiscountCampaignService {
     public Flux<DiscountCampaignDto> listAll() {
         return database.sql("""
                 SELECT id, name, kind, code, discount_type, discount_value, min_order_total,
-                       max_uses, used_count, starts_at, ends_at, active, created_at, updated_at
+                       max_uses, used_count, starts_at, ends_at, active, terms, created_at, updated_at
                 FROM discount_campaign
                 ORDER BY active DESC, id DESC
                 """)
@@ -42,11 +42,11 @@ public class DiscountCampaignService {
         return checkCode.then(Mono.defer(() -> {
             DatabaseClient.GenericExecuteSpec spec = database.sql("""
                     INSERT INTO discount_campaign
-                        (name, kind, code, discount_type, discount_value, min_order_total, max_uses, starts_at, ends_at, active, created_at, updated_at)
+                        (name, kind, code, discount_type, discount_value, min_order_total, max_uses, starts_at, ends_at, active, terms, created_at, updated_at)
                     VALUES
-                        (:name, :kind, :code, :discountType, :discountValue, :minOrderTotal, :maxUses, :startsAt, :endsAt, :active, NOW(), NOW())
+                        (:name, :kind, :code, :discountType, :discountValue, :minOrderTotal, :maxUses, :startsAt, :endsAt, :active, :terms, NOW(), NOW())
                     RETURNING id, name, kind, code, discount_type, discount_value, min_order_total,
-                              max_uses, used_count, starts_at, ends_at, active, created_at, updated_at
+                              max_uses, used_count, starts_at, ends_at, active, terms, created_at, updated_at
                     """)
                     .bind("name", norm.name())
                     .bind("kind", norm.kind())
@@ -58,6 +58,7 @@ public class DiscountCampaignService {
             spec = bindNullable(spec, "maxUses", norm.maxUses(), Integer.class);
             spec = bindNullable(spec, "startsAt", norm.startsAt(), LocalDateTime.class);
             spec = bindNullable(spec, "endsAt", norm.endsAt(), LocalDateTime.class);
+            spec = bindNullable(spec, "terms", norm.terms(), String.class);
             return spec.map((row, meta) -> mapRow(row)).one();
         }));
     }
@@ -81,10 +82,11 @@ public class DiscountCampaignService {
                         starts_at = :startsAt,
                         ends_at = :endsAt,
                         active = :active,
+                        terms = :terms,
                         updated_at = NOW()
                     WHERE id = :id
                     RETURNING id, name, kind, code, discount_type, discount_value, min_order_total,
-                              max_uses, used_count, starts_at, ends_at, active, created_at, updated_at
+                              max_uses, used_count, starts_at, ends_at, active, terms, created_at, updated_at
                     """)
                     .bind("id", id)
                     .bind("name", norm.name())
@@ -97,6 +99,7 @@ public class DiscountCampaignService {
             spec = bindNullable(spec, "maxUses", norm.maxUses(), Integer.class);
             spec = bindNullable(spec, "startsAt", norm.startsAt(), LocalDateTime.class);
             spec = bindNullable(spec, "endsAt", norm.endsAt(), LocalDateTime.class);
+            spec = bindNullable(spec, "terms", norm.terms(), String.class);
             return spec.map((row, meta) -> mapRow(row)).one()
                     .switchIfEmpty(Mono.error(new ResponseStatusException(HttpStatus.NOT_FOUND, "Descuento no encontrado.")));
         }));
@@ -108,7 +111,7 @@ public class DiscountCampaignService {
                 SET active = NOT active, updated_at = NOW()
                 WHERE id = :id
                 RETURNING id, name, kind, code, discount_type, discount_value, min_order_total,
-                          max_uses, used_count, starts_at, ends_at, active, created_at, updated_at
+                          max_uses, used_count, starts_at, ends_at, active, terms, created_at, updated_at
                 """)
                 .bind("id", id)
                 .map((row, meta) -> mapRow(row))
@@ -129,7 +132,7 @@ public class DiscountCampaignService {
     /** Devuelve la campaña automática (GLOBAL o WEB) vigente con mayor porcentaje de descuento. */
     public Mono<ActiveAutoDiscount> getBestActiveAutoWebDiscount() {
         return database.sql("""
-                SELECT id, name, kind, discount_value, starts_at, ends_at
+                SELECT id, name, kind, discount_value, starts_at, ends_at, terms
                 FROM discount_campaign
                 WHERE active = TRUE
                   AND kind IN ('GLOBAL', 'WEB')
@@ -146,23 +149,28 @@ public class DiscountCampaignService {
                         row.get("kind", String.class),
                         row.get("discount_value", BigDecimal.class),
                         row.get("starts_at", LocalDateTime.class),
-                        row.get("ends_at", LocalDateTime.class)
+                        row.get("ends_at", LocalDateTime.class),
+                        row.get("terms", String.class)
                 ))
                 .one();
     }
 
-    public Mono<CouponValidationResult> validateCoupon(String rawCode, BigDecimal subtotal) {
+    public Mono<CouponValidationResult> validateCoupon(String rawCode, BigDecimal eligibleBaseSubtotal) {
         String code = rawCode == null ? "" : rawCode.trim().toUpperCase(Locale.ROOT);
         if (code.isEmpty()) {
             return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ingresa un código de cupón."));
         }
-        BigDecimal safeSubtotal = subtotal != null && subtotal.compareTo(BigDecimal.ZERO) > 0
-                ? subtotal.setScale(2, RoundingMode.HALF_UP)
+        BigDecimal safeSubtotal = eligibleBaseSubtotal != null && eligibleBaseSubtotal.compareTo(BigDecimal.ZERO) > 0
+                ? eligibleBaseSubtotal.setScale(2, RoundingMode.HALF_UP)
                 : BigDecimal.ZERO;
+        if (safeSubtotal.compareTo(BigDecimal.ZERO) <= 0) {
+            return Mono.error(new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST, "Los cupones no aplican sobre promos o packs por plantilla."));
+        }
 
         return database.sql("""
                 SELECT id, name, kind, code, discount_type, discount_value, min_order_total,
-                       max_uses, used_count, starts_at, ends_at, active, created_at, updated_at
+                       max_uses, used_count, starts_at, ends_at, active, terms, created_at, updated_at
                 FROM discount_campaign
                 WHERE kind = 'COUPON' AND UPPER(code) = :code
                 LIMIT 1
@@ -188,7 +196,7 @@ public class DiscountCampaignService {
                     if (coupon.minOrderTotal() != null && safeSubtotal.compareTo(coupon.minOrderTotal()) < 0) {
                         return Mono.error(new ResponseStatusException(
                                 HttpStatus.BAD_REQUEST,
-                                "Compra mínima de S/ " + coupon.minOrderTotal().setScale(2, RoundingMode.HALF_UP) + " para usar este cupón."));
+                                "Compra mínima de S/ " + coupon.minOrderTotal().setScale(2, RoundingMode.HALF_UP) + " en productos elegibles para usar este cupón."));
                     }
 
                     BigDecimal discountAmount;
@@ -208,7 +216,8 @@ public class DiscountCampaignService {
                             coupon.discountType(),
                             coupon.discountValue(),
                             discountAmount,
-                            finalTotal
+                            finalTotal,
+                            coupon.terms()
                     ));
                 });
     }
@@ -275,10 +284,11 @@ public class DiscountCampaignService {
                 : null;
         Integer maxUses = req.maxUses() != null && req.maxUses() > 0 ? req.maxUses() : null;
         boolean active = req.active() == null || req.active();
+        String terms = req.terms() != null && !req.terms().trim().isEmpty() ? req.terms().trim() : null;
         return new NormalizedRequest(
                 name, kind, code, discountType,
                 value.setScale(2, RoundingMode.HALF_UP),
-                minOrder, maxUses, req.startsAt(), req.endsAt(), active
+                minOrder, maxUses, req.startsAt(), req.endsAt(), active, terms
         );
     }
 
@@ -296,6 +306,7 @@ public class DiscountCampaignService {
                 row.get("starts_at", LocalDateTime.class),
                 row.get("ends_at", LocalDateTime.class),
                 Boolean.TRUE.equals(row.get("active", Boolean.class)),
+                row.get("terms", String.class),
                 row.get("created_at", LocalDateTime.class),
                 row.get("updated_at", LocalDateTime.class)
         );
@@ -308,7 +319,8 @@ public class DiscountCampaignService {
 
     private record NormalizedRequest(
             String name, String kind, String code, String discountType, BigDecimal discountValue,
-            BigDecimal minOrderTotal, Integer maxUses, LocalDateTime startsAt, LocalDateTime endsAt, boolean active
+            BigDecimal minOrderTotal, Integer maxUses, LocalDateTime startsAt, LocalDateTime endsAt,
+            boolean active, String terms
     ) {}
 
     public record SaveDiscountRequest(
@@ -321,7 +333,8 @@ public class DiscountCampaignService {
             Integer maxUses,
             LocalDateTime startsAt,
             LocalDateTime endsAt,
-            Boolean active
+            Boolean active,
+            String terms
     ) {}
 
     public record DiscountCampaignDto(
@@ -337,6 +350,7 @@ public class DiscountCampaignService {
             LocalDateTime startsAt,
             LocalDateTime endsAt,
             boolean active,
+            String terms,
             LocalDateTime createdAt,
             LocalDateTime updatedAt
     ) {}
@@ -347,7 +361,8 @@ public class DiscountCampaignService {
             String kind,
             BigDecimal percent,
             LocalDateTime startsAt,
-            LocalDateTime endsAt
+            LocalDateTime endsAt,
+            String terms
     ) {}
 
     public record CouponValidationResult(
@@ -357,6 +372,7 @@ public class DiscountCampaignService {
             String discountType,
             BigDecimal discountValue,
             BigDecimal discountAmount,
-            BigDecimal finalTotal
+            BigDecimal finalTotal,
+            String terms
     ) {}
 }
