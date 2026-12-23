@@ -7,6 +7,7 @@ import java.util.List;
 @Data
 public class GuestQuoteOrderRequest {
     private List<Item> items;
+    private String couponCode;
 
     @Data
     public static class Item {

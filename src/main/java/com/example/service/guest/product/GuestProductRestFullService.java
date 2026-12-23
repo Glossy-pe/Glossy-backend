@@ -14,6 +14,7 @@ import com.example.repository.ProductImageRepository;
 import com.example.repository.ProductRepository;
 import com.example.repository.VariantImageRepository;
 import com.example.repository.VariantRepository;
+import com.example.service.discount.DiscountCampaignService;
 import com.example.service.manager.sale.ManagerSaleTemplateService;
 import com.example.service.manager.product.ManagerProductFacetService;
 import com.example.service.review.ProductReviewService;
@@ -66,6 +67,9 @@ public class GuestProductRestFullService {
 
     @Autowired
     private DatabaseClient databaseClient;
+
+    @Autowired
+    private DiscountCampaignService discountCampaignService;
 
     public Mono<GuestProductResponseFull> getProductByIdFull(Long id) {
         return productRepository.findById(id)
@@ -359,33 +363,45 @@ public class GuestProductRestFullService {
     }
 
     private Mono<List<GuestVariantResponseFull>> resolveVariants(Long productId) {
-        return variantRepository.findByProductId(productId)
-                .flatMap(variant ->
-                        variantImageRepository.findByProductVariantId(variant.getId())
-                                .map(variantImageMapper::toResponse)
-                                .collectList()
-                                .map(images -> {
-                                    GuestVariantResponseFull variantResponse = variantMapper.toResponseFull(variant);
-                                    variantResponse.setImages(images);
-                                    applyActiveDiscount(variant, variantResponse);
-                                    return variantResponse;
-                                })
-                )
-                .collectList();
+        return discountCampaignService.getBestActiveAutoWebDiscount()
+                .map(DiscountCampaignService.ActiveAutoDiscount::percent)
+                .defaultIfEmpty(java.math.BigDecimal.ZERO)
+                .flatMap(autoPercent -> variantRepository.findByProductId(productId)
+                        .flatMap(variant ->
+                                variantImageRepository.findByProductVariantId(variant.getId())
+                                        .map(variantImageMapper::toResponse)
+                                        .collectList()
+                                        .map(images -> {
+                                            GuestVariantResponseFull variantResponse = variantMapper.toResponseFull(variant);
+                                            variantResponse.setImages(images);
+                                            applyActiveDiscount(variant, variantResponse, autoPercent);
+                                            return variantResponse;
+                                        })
+                        )
+                        .collectList());
     }
 
-    private void applyActiveDiscount(com.example.entity.ProductVariant variant, GuestVariantResponseFull response) {
+    private void applyActiveDiscount(
+            com.example.entity.ProductVariant variant,
+            GuestVariantResponseFull response,
+            java.math.BigDecimal autoWebPercent) {
         var basePrice = variant.getPrice();
         response.setRegularPrice(basePrice);
-        var percent = variant.getDiscountPercent();
+        var variantPercent = variant.getDiscountPercent();
         var now = java.time.LocalDateTime.now();
-        boolean active = percent != null && percent.signum() > 0
+        boolean variantActive = variantPercent != null && variantPercent.signum() > 0
                 && (variant.getDiscountStartAt() == null || !now.isBefore(variant.getDiscountStartAt()))
                 && (variant.getDiscountEndAt() == null || !now.isAfter(variant.getDiscountEndAt()));
-        if (active && basePrice != null) {
-            response.setDiscountPercent(percent);
+
+        java.math.BigDecimal effectivePercent = variantActive ? variantPercent : java.math.BigDecimal.ZERO;
+        if (autoWebPercent != null && autoWebPercent.compareTo(effectivePercent) > 0) {
+            effectivePercent = autoWebPercent;
+        }
+
+        if (effectivePercent.signum() > 0 && basePrice != null) {
+            response.setDiscountPercent(effectivePercent);
             response.setPrice(basePrice.multiply(java.math.BigDecimal.ONE
-                    .subtract(percent.divide(new java.math.BigDecimal("100"), 6, java.math.RoundingMode.HALF_UP)))
+                    .subtract(effectivePercent.divide(new java.math.BigDecimal("100"), 6, java.math.RoundingMode.HALF_UP)))
                     .setScale(2, java.math.RoundingMode.HALF_UP));
         } else {
             response.setDiscountPercent(java.math.BigDecimal.ZERO);
