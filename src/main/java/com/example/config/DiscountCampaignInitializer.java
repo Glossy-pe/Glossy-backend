@@ -29,10 +29,12 @@ public class DiscountCampaignInitializer implements ApplicationRunner {
                     starts_at TIMESTAMP NULL,
                     ends_at TIMESTAMP NULL,
                     active BOOLEAN NOT NULL DEFAULT TRUE,
+                    terms TEXT NULL,
                     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
                     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
                 )
                 """).then()
+                .then(database.sql("ALTER TABLE discount_campaign ADD COLUMN IF NOT EXISTS terms TEXT NULL").then())
                 .then(database.sql("CREATE UNIQUE INDEX IF NOT EXISTS ux_discount_campaign_code ON discount_campaign (UPPER(code)) WHERE code IS NOT NULL").then())
                 .then(database.sql("CREATE INDEX IF NOT EXISTS ix_discount_campaign_kind_active ON discount_campaign (kind, active)").then())
                 .block();
