@@ -39,3 +39,4 @@ jobs:
           cd ~/projects/glossy/infra
           docker compose pull backend-service
           docker compose up -d backend-service
+          docker image prune -f
