@@ -4,6 +4,7 @@ import com.example.dto.admin.response.page.PageResponse;
 import com.example.dto.manager.request.product.ManagerProductRequest;
 import com.example.dto.manager.response.product.ManagerProductResponse;
 import com.example.entity.Product;
+import com.example.exception.ResourceNotFoundException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -60,6 +61,24 @@ public class ManagerProductService {
     }
 
     public Mono<Void> delete(Long id) {
-        return productRepository.deleteById(id);
+        return productRepository.findById(id)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Product not found with id: " + id)))
+                .flatMap(product -> {
+                    product.softDelete();
+                    product.setActive(false);
+                    return productRepository.save(product);
+                })
+                .then();
+    }
+
+    public Mono<ManagerProductResponse> restore(Long id) {
+        return productRepository.findById(id)
+                .switchIfEmpty(Mono.error(new ResourceNotFoundException("Product not found with id: " + id)))
+                .flatMap(product -> {
+                    product.restore();
+                    product.setActive(true);
+                    return productRepository.save(product);
+                })
+                .map(productMapper::toResponse);
     }
 }

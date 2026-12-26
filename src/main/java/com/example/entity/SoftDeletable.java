@@ -17,4 +17,9 @@ public abstract class SoftDeletable extends Auditable {
         this.deleted = true;
         this.deletedAt = LocalDateTime.now();
     }
+
+    public void restore() {
+        this.deleted = false;
+        this.deletedAt = null;
+    }
 }

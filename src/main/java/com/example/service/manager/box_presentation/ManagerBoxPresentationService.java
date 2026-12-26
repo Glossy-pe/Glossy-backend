@@ -6,7 +6,6 @@ import com.example.exception.ResourceNotFoundException;
 import com.example.repository.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
-import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
@@ -20,7 +19,6 @@ public class ManagerBoxPresentationService {
     @Autowired private BoxPresentationRepository boxPresentationRepository;
     @Autowired private ProductRepository productRepository;
     @Autowired private VariantRepository variantRepository;
-    @Autowired private DatabaseClient database;
 
     public Mono<ManagerBoxPresentationResponse> getByProductId(Long productId) {
         return boxPresentationRepository.findByProductId(productId)
@@ -71,12 +69,7 @@ public class ManagerBoxPresentationService {
                                                     return variantRepository.save(variant);
                                                 })
                                                 .then();
-                                Mono<Void> resetHistoryMono = Boolean.TRUE.equals(r.getResetHistory())
-                                        ? database.sql("DELETE FROM variant_stock_batch WHERE product_id = :productId")
-                                                .bind("productId", saved.getProductId())
-                                                .fetch().rowsUpdated().then()
-                                        : Mono.empty();
-                                return updateCosts.then(resetHistoryMono).thenReturn(saved);
+                                return updateCosts.thenReturn(saved);
                             });
                 })
                 .flatMap(this::toResponse);

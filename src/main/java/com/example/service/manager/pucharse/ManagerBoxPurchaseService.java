@@ -9,7 +9,6 @@ import com.example.entity.Purchase;
 import com.example.entity.PurchaseItem;
 import com.example.exception.ResourceNotFoundException;
 import com.example.repository.*;
-import com.example.service.manager.variant.ManagerStockHistoryService;
 import com.example.utils.PurchaseType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
@@ -36,7 +35,6 @@ public class ManagerBoxPurchaseService {
     @Autowired private ProductRepository productRepository;
     @Autowired private VariantRepository variantRepository;
     @Autowired private BoxPresentationRepository boxPresentationRepository;
-    @Autowired private ManagerStockHistoryService stockHistoryService;
 
     @Transactional
     public Mono<List<ManagerPurchaseResponse>> registerBoxes(ManagerBoxPurchaseRequest r) {
@@ -63,7 +61,7 @@ public class ManagerBoxPurchaseService {
                 .flatMap(t -> {
                     BigDecimal configuredCost = t.getT1().getCostPerBox();
                     if (configuredCost == null)
-                        return Mono.error(bad("Define el costo por box en el historial de stock antes de registrar ingresos"));
+                        return Mono.error(bad("Define el costo por box en la Presentación BOX antes de registrar ingresos"));
                     r.setCostPerBox(configuredCost);
                     return persist(r, t.getT1(), t.getT2());
                 });
@@ -147,13 +145,7 @@ public class ManagerBoxPurchaseService {
                 return pi;
             }).toList();
             return purchaseItemRepository.saveAll(items).collectList()
-                    .flatMap(savedItems -> {
-                        Map<Long, Integer> quantities = savedItems.stream().collect(java.util.stream.Collectors.toMap(
-                                PurchaseItem::getVariantId, PurchaseItem::getQuantity));
-                        return stockHistoryService.receive(saved.getProductId(), saved.getId(), "BOX", boxMode, date,
-                                        saved.getNotes(), quantities)
-                                .then(Mono.fromSupplier(() -> toResponse(saved, savedItems)));
-                    });
+                    .map(savedItems -> toResponse(saved, savedItems));
         });
     }
 
