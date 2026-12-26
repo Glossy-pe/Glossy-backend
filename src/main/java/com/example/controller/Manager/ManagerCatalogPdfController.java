@@ -3,6 +3,8 @@ package com.example.controller.Manager;
 import com.example.service.manager.catalog.ManagerCatalogPdfService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
+import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Mono;
 
@@ -43,5 +45,20 @@ public class ManagerCatalogPdfController {
     @DeleteMapping("/reset")
     public Mono<Map<String, Object>> reset(@RequestParam(defaultValue = "prod") String env) {
         return catalogPdfService.resetCatalog(env);
+    }
+
+    @PostMapping(value = "/intro/{slot}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public Mono<Map<String, Object>> uploadIntroPage(
+            @PathVariable int slot,
+            @RequestParam(defaultValue = "prod") String env,
+            @RequestPart("file") FilePart file) {
+        return catalogPdfService.uploadIntroPdf(env, slot, file);
+    }
+
+    @DeleteMapping("/intro/{slot}")
+    public Mono<Map<String, Object>> resetIntroPage(
+            @PathVariable int slot,
+            @RequestParam(defaultValue = "prod") String env) {
+        return catalogPdfService.resetIntroPdf(env, slot);
     }
 }
