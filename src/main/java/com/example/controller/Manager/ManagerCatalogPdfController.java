@@ -6,6 +6,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Mono;
 
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -29,12 +30,18 @@ public class ManagerCatalogPdfController {
     @PostMapping("/generate")
     public Mono<Map<String, Object>> generate(
             @RequestParam(defaultValue = "prod") String env,
-            @RequestParam(defaultValue = "false") boolean force) {
-        return catalogPdfService.startGeneration(env, force);
+            @RequestParam(defaultValue = "false") boolean force,
+            @RequestParam(required = false) List<String> categories) {
+        return catalogPdfService.startGeneration(env, force, categories);
     }
 
     @PostMapping("/cancel")
     public Mono<Map<String, Object>> cancel(@RequestParam(defaultValue = "prod") String env) {
         return Mono.just(catalogPdfService.cancelGeneration(env));
+    }
+
+    @DeleteMapping("/reset")
+    public Mono<Map<String, Object>> reset(@RequestParam(defaultValue = "prod") String env) {
+        return catalogPdfService.resetCatalog(env);
     }
 }
