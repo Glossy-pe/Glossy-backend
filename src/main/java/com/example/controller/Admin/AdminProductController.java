@@ -1,63 +1,33 @@
 package com.example.controller.Admin;
 
-import com.example.service.variant.VariantService;
-import lombok.RequiredArgsConstructor;
-import reactor.core.publisher.Flux;
-import reactor.core.publisher.Mono;
-
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.domain.PageRequest;
-import org.springframework.web.bind.annotation.*;
-
-import com.example.dto.admin.request.product.ProductRequest;
 import com.example.dto.admin.response.page.PageResponse;
-import com.example.dto.admin.response.product.ProductResponse;
-import com.example.dto.admin.response.variant.VariantResponse;
-import com.example.service.product.ProductService;
+import com.example.dto.admin.response.product.AdminProductSummaryResponse;
+import com.example.dto.manager.response.product.ManagerProductResponse;
+import com.example.service.admin.product.AdminProductService;
+import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+import reactor.core.publisher.Mono;
 
 @RestController
 @RequestMapping("/admin/products")
 @RequiredArgsConstructor
 public class AdminProductController {
-    
-    @Autowired
-    private ProductService productService;
 
     @Autowired
-    private VariantService variantService;
+    private AdminProductService adminProductService;
 
     @GetMapping
-    public Mono<PageResponse<ProductResponse>> getAll(
+    public Mono<PageResponse<AdminProductSummaryResponse>> getProducts(
             @RequestParam(defaultValue = "0") int page,
-            @RequestParam(defaultValue = "10") int size) {
-        return productService.getAllProducts(PageRequest.of(page, size));
+            @RequestParam(defaultValue = "12") int size,
+            @RequestParam(defaultValue = "deleted") String status,
+            @RequestParam(required = false) String q) {
+        return adminProductService.getProducts(page, size, status, q);
     }
 
-    @GetMapping("/{id}")
-    public Mono<ProductResponse> getById(@PathVariable Long id) {
-        return productService.getProductById(id);
-    }
-
-    @GetMapping("/{id}/variants")
-    public Flux<VariantResponse> getVariantsByProductId(@PathVariable Long id) {
-        return variantService.getVariantByProductId(id);
-    }
-
-    @PostMapping
-    public Mono<ProductResponse> create(@RequestBody ProductRequest request) {
-        return productService.create(request);
-    }
-
-    @PutMapping("/{id}")
-    public Mono<ProductResponse> update(
-            @PathVariable Long id,
-            @RequestBody ProductRequest request
-    ) {
-        return productService.update(id, request);
-    }
-
-    @DeleteMapping("/{id}")
-    public Mono<Void> delete(@PathVariable Long id) {
-        return productService.delete(id);
+    @PostMapping("/{id}/restore")
+    public Mono<ManagerProductResponse> restore(@PathVariable Long id) {
+        return adminProductService.restoreProduct(id);
     }
 }

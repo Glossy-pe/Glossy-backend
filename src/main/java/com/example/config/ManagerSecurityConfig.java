@@ -27,7 +27,7 @@ public class ManagerSecurityConfig {
     private final String jwkSetUri;
 
     public ManagerSecurityConfig(
-            @Value("${security.manager-emails:ricardoyalico26@gmail.com,rominagamarra615@gmail.com}") String managerEmails,
+            @Value("${security.manager-emails:ricardoyalico26@gmail.com,rominagamarra615@gmail.com,ricardo27@gmail.com}") String managerEmails,
             @Value("${security.jwt.jwk-set-uri:http://localhost:9000/oauth2/jwks}") String jwkSetUri) {
         this.allowedManagerEmails = Arrays.stream(managerEmails.split(","))
                 .map(String::trim)
@@ -46,7 +46,7 @@ public class ManagerSecurityConfig {
                 .csrf(ServerHttpSecurity.CsrfSpec::disable)
                 .authorizeExchange(exchanges -> exchanges
                         .pathMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .pathMatchers("/manager/**", "/api/manager/**")
+                        .pathMatchers("/manager/**", "/api/manager/**", "/admin/**", "/api/admin/**")
                         .access((authentication, context) -> authentication
                                 .filter(JwtAuthenticationToken.class::isInstance)
                                 .cast(JwtAuthenticationToken.class)
