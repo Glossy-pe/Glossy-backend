@@ -280,17 +280,19 @@ public class ManagerCatalogPdfService {
         String safeEnv = normalizeEnv(env);
         String prefix = r2Prefix(safeEnv);
 
-        JobProgress existing = jobs.get(safeEnv);
-        if (existing != null && "RUNNING".equals(existing.status)) {
-            Map<String, Object> resp = new LinkedHashMap<>();
-            resp.put("status", "RUNNING");
-            resp.put("message", "Ya hay una generación en curso.");
-            resp.put("job", existing.toMap());
-            return Mono.just(resp);
+        final JobProgress job;
+        synchronized (jobs) {
+            JobProgress existing = jobs.get(safeEnv);
+            if (existing != null && "RUNNING".equals(existing.status)) {
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("status", "RUNNING");
+                resp.put("message", "Ya hay una generación en curso.");
+                resp.put("job", existing.toMap());
+                return Mono.just(resp);
+            }
+            job = new JobProgress(safeEnv);
+            jobs.put(safeEnv, job);
         }
-
-        JobProgress job = new JobProgress(safeEnv);
-        jobs.put(safeEnv, job);
 
         jobExecutor.submit(() -> {
             try {
@@ -320,6 +322,7 @@ public class ManagerCatalogPdfService {
                 job.phase = "Error durante la generación";
                 job.error = root.getClass().getSimpleName() + (msg != null && !msg.isBlank() ? ": " + msg : "");
             } finally {
+                jpegCache.clear();
                 job.finishedAt = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
             }
         });
@@ -1123,7 +1126,7 @@ public class ManagerCatalogPdfService {
         }
 
         String devBadge = !"prod".equals(env) ? "<span class=\"dev-badge\">DESARROLLO</span>" : "";
-        return """
+        String template = """
                 <!DOCTYPE html>
                 <html lang="es">
                 <head>
@@ -1170,16 +1173,20 @@ public class ManagerCatalogPdfService {
                 <body>
                 <div class="wrap">
                   <header>
-                    <div class="eyebrow">Glossy.pe · Catálogo Oficial %s</div>
+                    <div class="eyebrow">Glossy.pe · Catálogo Oficial {{DEV_BADGE}}</div>
                     <h1>Catálogo por Categorías</h1>
                     <p class="sub">Elige una categoría para abrir su catálogo PDF</p>
                   </header>
-                  <div class="grid">%s</div>
-                  <footer>Actualizado: %s · Glossy.pe</footer>
+                  <div class="grid">{{CARDS}}</div>
+                  <footer>Actualizado: {{UPDATED_AT}} · Glossy.pe</footer>
                 </div>
                 </body>
                 </html>
-                """.formatted(devBadge, cards.toString(), escHtml(updatedAt));
+                """;
+        return template
+                .replace("{{DEV_BADGE}}", devBadge)
+                .replace("{{CARDS}}", cards.toString())
+                .replace("{{UPDATED_AT}}", escHtml(updatedAt));
     }
 
     // ── Helpers & Diff Computation ───────────────────────────────────────────
