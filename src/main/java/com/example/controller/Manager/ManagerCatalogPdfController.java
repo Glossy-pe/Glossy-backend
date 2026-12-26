@@ -32,4 +32,9 @@ public class ManagerCatalogPdfController {
             @RequestParam(defaultValue = "false") boolean force) {
         return catalogPdfService.startGeneration(env, force);
     }
+
+    @PostMapping("/cancel")
+    public Mono<Map<String, Object>> cancel(@RequestParam(defaultValue = "prod") String env) {
+        return Mono.just(catalogPdfService.cancelGeneration(env));
+    }
 }

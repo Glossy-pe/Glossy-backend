@@ -182,10 +182,14 @@ public class ManagerCatalogPdfService {
         return t;
     });
 
+    private static final class CancelledException extends RuntimeException {
+        CancelledException() { super("Proceso cancelado por el usuario"); }
+    }
+
     private static final class JobProgress {
         final String jobId;
         final String env;
-        volatile String status; // IDLE, RUNNING, COMPLETED, UP_TO_DATE, FAILED
+        volatile String status; // IDLE, RUNNING, COMPLETED, UP_TO_DATE, CANCELLED, FAILED
         volatile String phase;
         volatile String currentCategory;
         volatile int completedCategories;
@@ -196,6 +200,8 @@ public class ManagerCatalogPdfService {
         volatile String finishedAt;
         volatile String error;
         volatile Map<String, Object> summary;
+        volatile boolean cancelRequested;
+        volatile Future<?> future;
 
         JobProgress(String env) {
             this.jobId = UUID.randomUUID().toString();
@@ -219,8 +225,15 @@ public class ManagerCatalogPdfService {
             m.put("started_at", startedAt);
             m.put("finished_at", finishedAt);
             m.put("error", error);
+            m.put("cancel_requested", cancelRequested);
             m.put("summary", summary);
             return m;
+        }
+    }
+
+    private void checkCancelled(JobProgress job) {
+        if (job.cancelRequested || Thread.currentThread().isInterrupted()) {
+            throw new CancelledException();
         }
     }
 
@@ -278,6 +291,24 @@ public class ManagerCatalogPdfService {
         return job.toMap();
     }
 
+    public Map<String, Object> cancelGeneration(String env) {
+        String safeEnv = normalizeEnv(env);
+        JobProgress job;
+        synchronized (jobs) {
+            job = jobs.get(safeEnv);
+            if (job == null || !"RUNNING".equals(job.status)) {
+                return getJobStatus(safeEnv);
+            }
+            job.cancelRequested = true;
+            job.phase = "Cancelando proceso...";
+            Future<?> fut = job.future;
+            if (fut != null) {
+                fut.cancel(true);
+            }
+        }
+        return job.toMap();
+    }
+
     public Mono<Map<String, Object>> startGeneration(String env, boolean force) {
         String safeEnv = normalizeEnv(env);
         String prefix = r2Prefix(safeEnv);
@@ -296,15 +327,19 @@ public class ManagerCatalogPdfService {
             jobs.put(safeEnv, job);
         }
 
-        jobExecutor.submit(() -> {
+        job.future = jobExecutor.submit(() -> {
             try {
+                checkCancelled(job);
                 job.phase = "Consultando productos y estado actual...";
                 List<Map<String, Object>> products = fetchEligibleProducts().block(Duration.ofSeconds(30));
                 if (products == null) products = List.of();
+                checkCancelled(job);
                 Map<String, Object> state = readStateFromR2(prefix).block(Duration.ofSeconds(20));
                 if (state == null) state = new HashMap<>();
+                checkCancelled(job);
 
                 Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, force, job);
+                checkCancelled(job);
                 job.summary = summary;
                 if ("up_to_date".equals(summary.get("status"))) {
                     job.status = "UP_TO_DATE";
@@ -313,16 +348,26 @@ public class ManagerCatalogPdfService {
                     job.status = "COMPLETED";
                     job.phase = "Catálogo PDF actualizado y publicado en R2.";
                 }
+            } catch (CancelledException ce) {
+                job.status = "CANCELLED";
+                job.phase = "Generación cancelada por el usuario.";
+                job.error = null;
             } catch (Throwable t) {
-                log.error("Error generando catálogo PDF (env={}, force={})", safeEnv, force, t);
-                Throwable root = t;
-                while (root.getCause() != null && root.getCause() != root) {
-                    root = root.getCause();
+                if (job.cancelRequested || t instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
+                    job.status = "CANCELLED";
+                    job.phase = "Generación cancelada por el usuario.";
+                    job.error = null;
+                } else {
+                    log.error("Error generando catálogo PDF (env={}, force={})", safeEnv, force, t);
+                    Throwable root = t;
+                    while (root.getCause() != null && root.getCause() != root) {
+                        root = root.getCause();
+                    }
+                    String msg = root.getMessage();
+                    job.status = "FAILED";
+                    job.phase = "Error durante la generación";
+                    job.error = root.getClass().getSimpleName() + (msg != null && !msg.isBlank() ? ": " + msg : "");
                 }
-                String msg = root.getMessage();
-                job.status = "FAILED";
-                job.phase = "Error durante la generación";
-                job.error = root.getClass().getSimpleName() + (msg != null && !msg.isBlank() ? ": " + msg : "");
             } finally {
                 jpegCache.clear();
                 job.finishedAt = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
@@ -520,9 +565,13 @@ public class ManagerCatalogPdfService {
                     cacheFutures.add(Map.entry(p, fut));
                 }
                 for (Map.Entry<Map<String, Object>, Future<Boolean>> entry : cacheFutures) {
+                    checkCancelled(job);
                     boolean ok = false;
                     try {
                         ok = Boolean.TRUE.equals(entry.getValue().get(20, TimeUnit.SECONDS));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new CancelledException();
                     } catch (Exception ignored) {
                     }
                     if (!ok) productsToRender.add(entry.getKey());
@@ -553,11 +602,13 @@ public class ManagerCatalogPdfService {
         if (!productsToRender.isEmpty()) {
             int totalToRender = productsToRender.size();
             for (int i = 0; i < totalToRender; i++) {
+                checkCancelled(job);
                 Map<String, Object> p = productsToRender.get(i);
                 String pid = String.valueOf(p.get("id"));
                 String catName = productCategoryMap.getOrDefault(pid, asString(p.get("category_name")));
                 job.phase = "Renderizando producto " + (i + 1) + "/" + totalToRender + ": " + asString(p.get("name"));
                 byte[] prodPdf = renderProductPdf(catName, p);
+                checkCancelled(job);
                 productPdfMap.put(pid, prodPdf);
                 uploadBytesToR2(prefix + "/products/" + pid + ".pdf", prodPdf, "application/pdf");
                 newlyCachedProductIds.add(pid);
@@ -583,10 +634,12 @@ public class ManagerCatalogPdfService {
             Double sizeMb;
 
             if (targetSlugs.contains(slug)) {
+                checkCancelled(job);
                 job.currentCategory = name;
                 job.phase = "Ensamblando y subiendo " + name + " (" + (job.completedCategories + 1) + "/" + job.totalCategories + ")...";
                 List<Map<String, Object>> catProducts = diff.byCategory.getOrDefault(name, List.of());
                 PdfRenderResult rendered = assembleCategoryPdf(name, catProducts, productPdfMap, introPage1, introPage2);
+                checkCancelled(job);
                 uploadBytesToR2(prefix + "/" + filename, rendered.pdfBytes, "application/pdf");
                 pagesVal = rendered.pageCount;
                 sizeMb = Math.round((rendered.pdfBytes.length / (1024.0 * 1024.0)) * 100.0) / 100.0;
@@ -618,6 +671,7 @@ public class ManagerCatalogPdfService {
         }
 
         // Upload simple visual HTML folder (with category images, NO brands/labels)
+        checkCancelled(job);
         job.currentCategory = null;
         job.phase = "Publicando carpeta visual y estado en Cloudflare R2...";
         String indexHtml = buildSimpleFolderHtml(env, categoriesForIndex, nowIso);
@@ -1181,19 +1235,26 @@ public class ManagerCatalogPdfService {
             List<Future<?>> futures = new ArrayList<>();
             for (String url : toDownload) {
                 futures.add(pool.submit(() -> {
+                    if (job.cancelRequested || Thread.currentThread().isInterrupted()) return;
                     try {
                         byte[] jpg = downloadAndCompressToJpeg(url);
                         if (jpg != null) jpegCache.put(url, jpg);
                     } finally {
                         int count = done.incrementAndGet();
                         job.downloadedImages = count;
-                        job.phase = "Descargando imágenes (" + count + "/" + toDownload.size() + ")...";
+                        if (!job.cancelRequested) {
+                            job.phase = "Descargando imágenes (" + count + "/" + toDownload.size() + ")...";
+                        }
                     }
                 }));
             }
             for (Future<?> f : futures) {
+                checkCancelled(job);
                 try {
                     f.get(15, TimeUnit.SECONDS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new CancelledException();
                 } catch (Exception ignored) {
                 }
             }
