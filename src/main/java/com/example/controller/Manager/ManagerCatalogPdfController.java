@@ -27,9 +27,4 @@ public class ManagerCatalogPdfController {
             @RequestParam(defaultValue = "false") boolean force) {
         return catalogPdfService.generate(env, force);
     }
-
-    @PostMapping("/open-folder")
-    public Mono<Map<String, Object>> openFolder(@RequestParam(defaultValue = "prod") String env) {
-        return catalogPdfService.openLocalFolder(env);
-    }
 }
