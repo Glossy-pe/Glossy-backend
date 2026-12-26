@@ -13,6 +13,8 @@ import com.lowagie.text.Rectangle;
 import com.lowagie.text.pdf.ColumnText;
 import com.lowagie.text.pdf.PdfContentByte;
 import com.lowagie.text.pdf.PdfGState;
+import com.lowagie.text.pdf.PdfImportedPage;
+import com.lowagie.text.pdf.PdfReader;
 import com.lowagie.text.pdf.PdfWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -371,6 +373,20 @@ public class ManagerCatalogPdfService {
                 .onErrorResume(err -> Mono.just(new HashMap<>()));
     }
 
+    private byte[] downloadBytesFromR2(String key) {
+        try {
+            GetObjectRequest req = GetObjectRequest.builder()
+                    .bucket(bucket)
+                    .key(key)
+                    .build();
+            ResponseBytes<GetObjectResponse> res = r2Client.getObject(req, AsyncResponseTransformer.toBytes())
+                    .get(15, TimeUnit.SECONDS);
+            return res != null ? res.asByteArray() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private void uploadBytesToR2(String key, byte[] bytes, String contentType) {
         PutObjectRequest req = PutObjectRequest.builder()
                 .bucket(bucket)
@@ -454,21 +470,100 @@ public class ManagerCatalogPdfService {
         job.totalCategories = targetSlugs.size();
         job.completedCategories = 0;
 
-        // Prefetch images only for categories being regenerated
-        Set<String> urlsToFetch = new LinkedHashSet<>();
+        Map<String, Object> prevCats = asMap(state.get("categories"));
+        Map<String, Object> prevProds = asMap(state.get("products"));
+
+        // Separate products in dirty categories into:
+        //  1) unchanged products that already have a cached mini-PDF in R2
+        //  2) changed/new products that must be freshly rendered
+        List<Map<String, Object>> productsToFetchCache = new ArrayList<>();
+        List<Map<String, Object>> productsToRender = new ArrayList<>();
+        Map<String, String> productCategoryMap = new LinkedHashMap<>();
+
         for (Map.Entry<String, List<Map<String, Object>>> entry : diff.byCategory.entrySet()) {
-            if (!targetSlugs.contains(slugify(entry.getKey()))) continue;
+            String catName = entry.getKey();
+            if (!targetSlugs.contains(slugify(catName))) continue;
             for (Map<String, Object> p : entry.getValue()) {
-                String mainUrl = asString(p.get("main_image_url"));
-                if (!mainUrl.isEmpty()) urlsToFetch.add(mainUrl);
-                for (Map<String, Object> v : asList(p.get("variants"))) {
-                    String vUrl = asString(v.get("image_url"));
-                    if (!vUrl.isEmpty()) urlsToFetch.add(vUrl);
+                String pid = String.valueOf(p.get("id"));
+                productCategoryMap.put(pid, catName);
+                Map<String, Object> prevP = asMap(prevProds.get(pid));
+                String currFp = productFingerprint(p);
+                boolean canReuseCache = !force
+                        && !prevP.isEmpty()
+                        && currFp.equals(prevP.get("fingerprint"))
+                        && Boolean.TRUE.equals(prevP.get("pdf_cached"));
+                if (canReuseCache) {
+                    productsToFetchCache.add(p);
+                } else {
+                    productsToRender.add(p);
                 }
             }
         }
-        job.phase = "Descargando y optimizando imágenes...";
-        prefetchImages(urlsToFetch, job);
+
+        // Download cached mini-PDFs from R2 in parallel for unchanged products
+        ConcurrentHashMap<String, byte[]> productPdfMap = new ConcurrentHashMap<>();
+        if (!productsToFetchCache.isEmpty()) {
+            job.phase = "Cargando " + productsToFetchCache.size() + " productos sin cambios desde caché R2...";
+            ExecutorService cachePool = Executors.newFixedThreadPool(8);
+            try {
+                List<Map.Entry<Map<String, Object>, Future<Boolean>>> cacheFutures = new ArrayList<>();
+                for (Map<String, Object> p : productsToFetchCache) {
+                    Future<Boolean> fut = cachePool.submit(() -> {
+                        String pid = String.valueOf(p.get("id"));
+                        byte[] cached = downloadBytesFromR2(prefix + "/products/" + pid + ".pdf");
+                        if (cached != null && cached.length > 0) {
+                            productPdfMap.put(pid, cached);
+                            return true;
+                        }
+                        return false;
+                    });
+                    cacheFutures.add(Map.entry(p, fut));
+                }
+                for (Map.Entry<Map<String, Object>, Future<Boolean>> entry : cacheFutures) {
+                    boolean ok = false;
+                    try {
+                        ok = Boolean.TRUE.equals(entry.getValue().get(20, TimeUnit.SECONDS));
+                    } catch (Exception ignored) {
+                    }
+                    if (!ok) productsToRender.add(entry.getKey());
+                }
+            } finally {
+                cachePool.shutdownNow();
+            }
+        }
+        int reusedProductsCount = productPdfMap.size();
+
+        // Prefetch images ONLY for products that actually need rendering
+        Set<String> urlsToFetch = new LinkedHashSet<>();
+        for (Map<String, Object> p : productsToRender) {
+            String mainUrl = asString(p.get("main_image_url"));
+            if (!mainUrl.isEmpty()) urlsToFetch.add(mainUrl);
+            for (Map<String, Object> v : asList(p.get("variants"))) {
+                String vUrl = asString(v.get("image_url"));
+                if (!vUrl.isEmpty()) urlsToFetch.add(vUrl);
+            }
+        }
+        if (!urlsToFetch.isEmpty()) {
+            job.phase = "Descargando imágenes de " + productsToRender.size() + " productos modificados...";
+            prefetchImages(urlsToFetch, job);
+        }
+
+        // Render and cache mini-PDFs ONLY for changed/new products
+        Set<String> newlyCachedProductIds = ConcurrentHashMap.newKeySet();
+        if (!productsToRender.isEmpty()) {
+            int totalToRender = productsToRender.size();
+            for (int i = 0; i < totalToRender; i++) {
+                Map<String, Object> p = productsToRender.get(i);
+                String pid = String.valueOf(p.get("id"));
+                String catName = productCategoryMap.getOrDefault(pid, asString(p.get("category_name")));
+                job.phase = "Renderizando producto " + (i + 1) + "/" + totalToRender + ": " + asString(p.get("name"));
+                byte[] prodPdf = renderProductPdf(catName, p);
+                productPdfMap.put(pid, prodPdf);
+                uploadBytesToR2(prefix + "/products/" + pid + ".pdf", prodPdf, "application/pdf");
+                newlyCachedProductIds.add(pid);
+            }
+        }
+        int renderedProductsCount = productsToRender.size();
 
         byte[] introPage1 = readClasspathBytes("catalog/page1.jpg");
         byte[] introPage2 = readClasspathBytes("catalog/page2.jpg");
@@ -476,7 +571,6 @@ public class ManagerCatalogPdfService {
         String nowIso = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         if (nowIso.length() > 19) nowIso = nowIso.substring(0, 19);
 
-        Map<String, Object> prevCats = asMap(state.get("categories"));
         Map<String, Object> finalCategoriesState = new LinkedHashMap<>();
         List<Map<String, Object>> categoriesForIndex = new ArrayList<>();
         List<String> updatedNames = new ArrayList<>();
@@ -490,9 +584,9 @@ public class ManagerCatalogPdfService {
 
             if (targetSlugs.contains(slug)) {
                 job.currentCategory = name;
-                job.phase = "Generando y subiendo " + name + " (" + (job.completedCategories + 1) + "/" + job.totalCategories + ")...";
+                job.phase = "Ensamblando y subiendo " + name + " (" + (job.completedCategories + 1) + "/" + job.totalCategories + ")...";
                 List<Map<String, Object>> catProducts = diff.byCategory.getOrDefault(name, List.of());
-                PdfRenderResult rendered = renderCategoryPdf(name, catProducts, introPage1, introPage2);
+                PdfRenderResult rendered = assembleCategoryPdf(name, catProducts, productPdfMap, introPage1, introPage2);
                 uploadBytesToR2(prefix + "/" + filename, rendered.pdfBytes, "application/pdf");
                 pagesVal = rendered.pageCount;
                 sizeMb = Math.round((rendered.pdfBytes.length / (1024.0 * 1024.0)) * 100.0) / 100.0;
@@ -541,14 +635,21 @@ public class ManagerCatalogPdfService {
                 objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(manifest),
                 "application/json; charset=utf-8");
 
-        // Persist state.json in R2
+        // Persist state.json in R2 (tracking pdf_cached per product)
         Map<String, Object> productsState = new LinkedHashMap<>();
         for (Map<String, Object> p : products) {
+            String pid = String.valueOf(p.get("id"));
+            String fp = productFingerprint(p);
+            Map<String, Object> prevP = asMap(prevProds.get(pid));
+            boolean isCached = newlyCachedProductIds.contains(pid)
+                    || productPdfMap.containsKey(pid)
+                    || (fp.equals(prevP.get("fingerprint")) && Boolean.TRUE.equals(prevP.get("pdf_cached")));
             Map<String, Object> ps = new LinkedHashMap<>();
             ps.put("name", p.get("name"));
             ps.put("category_name", p.get("category_name"));
-            ps.put("fingerprint", productFingerprint(p));
-            productsState.put(String.valueOf(p.get("id")), ps);
+            ps.put("fingerprint", fp);
+            ps.put("pdf_cached", isCached);
+            productsState.put(pid, ps);
         }
         Map<String, Object> newState = new LinkedHashMap<>();
         newState.put("env", env);
@@ -575,6 +676,8 @@ public class ManagerCatalogPdfService {
         summary.put("categories_count", categoriesForIndex.size());
         summary.put("total_pages", totalPages);
         summary.put("updated_categories", updatedNames);
+        summary.put("rendered_products_count", renderedProductsCount);
+        summary.put("reused_products_count", reusedProductsCount);
         summary.put("categories", categoriesForIndex);
         summary.put("missing_images_count", diff.missingImages.size());
         summary.put("last_generated_at", nowIso);
@@ -583,9 +686,37 @@ public class ManagerCatalogPdfService {
 
     // ── Pure-Java PDF Rendering (OpenPDF) ────────────────────────────────────
 
-    private PdfRenderResult renderCategoryPdf(
+    private byte[] renderProductPdf(String catName, Map<String, Object> product) throws Exception {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        Document doc = new Document(new Rectangle(PAGE_W, PAGE_H), 0, 0, 0, 0);
+        PdfWriter writer = PdfWriter.getInstance(doc, baos);
+        doc.open();
+
+        List<Map<String, Object>> variants = asList(product.get("variants"));
+        List<List<Map<String, Object>>> toneChunks = chunkList(variants, MAX_TONES_PER_PAGE);
+        int totalParts = toneChunks.size();
+
+        for (int partIdx = 0; partIdx < totalParts; partIdx++) {
+            if (partIdx > 0) doc.newPage();
+            drawProductPage(
+                    writer,
+                    catName,
+                    product,
+                    toneChunks.get(partIdx),
+                    partIdx + 1,
+                    totalParts,
+                    List.of()
+            );
+        }
+
+        doc.close();
+        return baos.toByteArray();
+    }
+
+    private PdfRenderResult assembleCategoryPdf(
             String catName,
             List<Map<String, Object>> catProducts,
+            Map<String, byte[]> productPdfMap,
             byte[] introPage1,
             byte[] introPage2) throws Exception {
 
@@ -594,63 +725,104 @@ public class ManagerCatalogPdfService {
         PdfWriter writer = PdfWriter.getInstance(doc, baos);
         doc.open();
 
+        List<PdfReader> openReaders = new ArrayList<>();
         int pages = 0;
-
-        // Pages 1 & 2: Canva cover + shipping info
-        if (introPage1 != null) {
-            drawIntroPage(doc, writer, introPage1);
-            pages++;
-        }
-        if (introPage2 != null) {
-            doc.newPage();
-            drawIntroPage(doc, writer, introPage2);
-            pages++;
-        }
-
-        // Page 3: Category Cover + Clickable Brands & Labels Index (NO product list)
-        if (pages > 0) doc.newPage();
-        drawCategoryIndexPage(writer, catName, catProducts);
-        pages++;
-
-        // Product pages (max 6 tones per page, multi-page pagination!)
-        Set<String> seenBrands = new HashSet<>();
-        Set<String> seenLabels = new HashSet<>();
-
-        for (Map<String, Object> p : catProducts) {
-            List<Map<String, Object>> variants = asList(p.get("variants"));
-            List<List<Map<String, Object>>> toneChunks = chunkList(variants, MAX_TONES_PER_PAGE);
-            int totalParts = toneChunks.size();
-
-            String rawBrand = asString(p.get("brand_name")).trim();
-            List<String> labels = asStringList(p.get("labels"));
-
-            List<String> destinations = new ArrayList<>();
-            if (!rawBrand.isEmpty()) {
-                String bSlug = slugify(rawBrand);
-                if (seenBrands.add(bSlug)) destinations.add("brand-" + bSlug);
-            }
-            for (String l : labels) {
-                String lSlug = slugify(l);
-                if (seenLabels.add(lSlug)) destinations.add("tag-" + lSlug);
-            }
-
-            for (int partIdx = 0; partIdx < totalParts; partIdx++) {
-                doc.newPage();
-                drawProductPage(
-                        writer,
-                        catName,
-                        p,
-                        toneChunks.get(partIdx),
-                        partIdx + 1,
-                        totalParts,
-                        partIdx == 0 ? destinations : List.of()
-                );
+        try {
+            // Pages 1 & 2: Canva cover + shipping info
+            if (introPage1 != null) {
+                drawIntroPage(doc, writer, introPage1);
                 pages++;
             }
+            if (introPage2 != null) {
+                doc.newPage();
+                drawIntroPage(doc, writer, introPage2);
+                pages++;
+            }
+
+            // Page 3: Category Cover + Clickable Brands & Labels Index (NO product list)
+            if (pages > 0) doc.newPage();
+            drawCategoryIndexPage(writer, catName, catProducts);
+            pages++;
+
+            // Assemble cached per-product mini-PDFs + register clickable index destinations
+            Set<String> seenBrands = new HashSet<>();
+            Set<String> seenLabels = new HashSet<>();
+
+            for (Map<String, Object> p : catProducts) {
+                String pid = String.valueOf(p.get("id"));
+                String rawBrand = asString(p.get("brand_name")).trim();
+                List<String> labels = asStringList(p.get("labels"));
+
+                List<String> destinations = new ArrayList<>();
+                if (!rawBrand.isEmpty()) {
+                    String bSlug = slugify(rawBrand);
+                    if (seenBrands.add(bSlug)) destinations.add("brand-" + bSlug);
+                }
+                for (String l : labels) {
+                    String lSlug = slugify(l);
+                    if (seenLabels.add(lSlug)) destinations.add("tag-" + lSlug);
+                }
+
+                byte[] prodPdfBytes = productPdfMap.get(pid);
+                if (prodPdfBytes != null && prodPdfBytes.length > 0) {
+                    PdfReader reader = new PdfReader(prodPdfBytes);
+                    openReaders.add(reader);
+                    int numPages = reader.getNumberOfPages();
+                    for (int pageNum = 1; pageNum <= numPages; pageNum++) {
+                        doc.newPage();
+                        PdfContentByte cb = writer.getDirectContent();
+                        PdfImportedPage imported = writer.getImportedPage(reader, pageNum);
+                        cb.addTemplate(imported, 0, 0);
+                        if (pageNum == 1 && !destinations.isEmpty()) {
+                            registerLocalDestinations(cb, destinations);
+                        }
+                        pages++;
+                    }
+                } else {
+                    // Fallback: render directly if somehow missing from map
+                    List<Map<String, Object>> variants = asList(p.get("variants"));
+                    List<List<Map<String, Object>>> toneChunks = chunkList(variants, MAX_TONES_PER_PAGE);
+                    int totalParts = toneChunks.size();
+                    for (int partIdx = 0; partIdx < totalParts; partIdx++) {
+                        doc.newPage();
+                        drawProductPage(
+                                writer,
+                                catName,
+                                p,
+                                toneChunks.get(partIdx),
+                                partIdx + 1,
+                                totalParts,
+                                partIdx == 0 ? destinations : List.of()
+                        );
+                        pages++;
+                    }
+                }
+            }
+
+            doc.close();
+        } finally {
+            for (PdfReader r : openReaders) {
+                try {
+                    r.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
 
-        doc.close();
         return new PdfRenderResult(baos.toByteArray(), pages);
+    }
+
+    private void registerLocalDestinations(PdfContentByte cb, List<String> destinations) throws Exception {
+        ColumnText destCt = new ColumnText(cb);
+        destCt.setSimpleColumn(10f, PAGE_H - 30f, 50f, PAGE_H - 10f);
+        Paragraph pDest = new Paragraph();
+        for (String d : destinations) {
+            Chunk c = new Chunk(" ");
+            c.setLocalDestination(d);
+            pDest.add(c);
+        }
+        destCt.addElement(pDest);
+        destCt.go();
     }
 
     private void drawIntroPage(Document doc, PdfWriter writer, byte[] jpgBytes) throws Exception {
