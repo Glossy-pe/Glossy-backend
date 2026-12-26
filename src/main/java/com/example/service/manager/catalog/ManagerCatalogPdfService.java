@@ -20,17 +20,25 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.HttpStatus;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 import software.amazon.awssdk.core.ResponseBytes;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
+import software.amazon.awssdk.services.s3.model.Delete;
+import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ObjectIdentifier;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
@@ -309,9 +317,47 @@ public class ManagerCatalogPdfService {
         return job.toMap();
     }
 
-    public Mono<Map<String, Object>> startGeneration(String env, boolean force) {
+    public Mono<Map<String, Object>> resetCatalog(String env) {
         String safeEnv = normalizeEnv(env);
         String prefix = r2Prefix(safeEnv);
+
+        synchronized (jobs) {
+            JobProgress existing = jobs.get(safeEnv);
+            if (existing != null && "RUNNING".equals(existing.status)) {
+                return Mono.error(new ResponseStatusException(
+                        HttpStatus.CONFLICT,
+                        "Hay una generación en curso. Cancélala primero antes de eliminar los PDFs."
+                ));
+            }
+        }
+
+        return Mono.fromCallable(() -> {
+            int deletedCount = deletePrefixFromR2(prefix + "/");
+            jobs.remove(safeEnv);
+            jpegCache.clear();
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("status", "ok");
+            out.put("env", safeEnv);
+            out.put("deleted_count", deletedCount);
+            out.put("message", "Se eliminaron " + deletedCount + " archivos de " + prefix + "/. Listo para empezar de 0.");
+            return out;
+        }).subscribeOn(Schedulers.boundedElastic());
+    }
+
+    public Mono<Map<String, Object>> startGeneration(String env, boolean force) {
+        return startGeneration(env, force, null);
+    }
+
+    public Mono<Map<String, Object>> startGeneration(String env, boolean force, List<String> selectedCategories) {
+        String safeEnv = normalizeEnv(env);
+        String prefix = r2Prefix(safeEnv);
+        List<String> cleanSelected = selectedCategories == null
+                ? List.of()
+                : selectedCategories.stream()
+                        .filter(s -> s != null && !s.isBlank())
+                        .map(String::trim)
+                        .distinct()
+                        .toList();
 
         final JobProgress job;
         synchronized (jobs) {
@@ -338,7 +384,7 @@ public class ManagerCatalogPdfService {
                 if (state == null) state = new HashMap<>();
                 checkCancelled(job);
 
-                Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, force, job);
+                Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, force, cleanSelected, job);
                 checkCancelled(job);
                 job.summary = summary;
                 if ("up_to_date".equals(summary.get("status"))) {
@@ -432,6 +478,35 @@ public class ManagerCatalogPdfService {
         }
     }
 
+    private int deletePrefixFromR2(String keyPrefix) {
+        int deleted = 0;
+        String continuationToken = null;
+        do {
+            ListObjectsV2Request.Builder listReq = ListObjectsV2Request.builder()
+                    .bucket(bucket)
+                    .prefix(keyPrefix)
+                    .maxKeys(1000);
+            if (continuationToken != null) {
+                listReq.continuationToken(continuationToken);
+            }
+            ListObjectsV2Response listResp = r2Client.listObjectsV2(listReq.build()).join();
+            List<S3Object> contents = listResp.contents();
+            if (contents != null && !contents.isEmpty()) {
+                List<ObjectIdentifier> ids = contents.stream()
+                        .map(obj -> ObjectIdentifier.builder().key(obj.key()).build())
+                        .toList();
+                DeleteObjectsRequest delReq = DeleteObjectsRequest.builder()
+                        .bucket(bucket)
+                        .delete(Delete.builder().objects(ids).quiet(true).build())
+                        .build();
+                r2Client.deleteObjects(delReq).join();
+                deleted += ids.size();
+            }
+            continuationToken = Boolean.TRUE.equals(listResp.isTruncated()) ? listResp.nextContinuationToken() : null;
+        } while (continuationToken != null);
+        return deleted;
+    }
+
     private void uploadBytesToR2(String key, byte[] bytes, String contentType) {
         PutObjectRequest req = PutObjectRequest.builder()
                 .bucket(bucket)
@@ -483,15 +558,28 @@ public class ManagerCatalogPdfService {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> runGeneration(
-            String env, String prefix, List<Map<String, Object>> products, Map<String, Object> state, boolean force, JobProgress job) throws Exception {
+            String env,
+            String prefix,
+            List<Map<String, Object>> products,
+            Map<String, Object> state,
+            boolean force,
+            List<String> selectedCategories,
+            JobProgress job) throws Exception {
         DiffResult diff = computeDiff(products, state, prefix);
         String folderUrl = publicBase() + "/" + prefix + "/index.html";
 
+        Set<String> allValidSlugs = new LinkedHashSet<>();
+        for (Map<String, Object> c : diff.categoriesStatus) {
+            allValidSlugs.add(String.valueOf(c.get("slug")));
+        }
+
         Set<String> targetSlugs = new LinkedHashSet<>();
-        if (force) {
-            for (Map<String, Object> c : diff.categoriesStatus) {
-                targetSlugs.add(String.valueOf(c.get("slug")));
+        if (selectedCategories != null && !selectedCategories.isEmpty()) {
+            for (String s : selectedCategories) {
+                if (allValidSlugs.contains(s)) targetSlugs.add(s);
             }
+        } else if (force) {
+            targetSlugs.addAll(allValidSlugs);
         } else {
             targetSlugs.addAll(diff.dirtySlugs);
         }
@@ -633,6 +721,9 @@ public class ManagerCatalogPdfService {
             Integer pagesVal;
             Double sizeMb;
 
+            String effectiveFingerprint;
+            boolean includeInPublicIndex;
+
             if (targetSlugs.contains(slug)) {
                 checkCancelled(job);
                 job.currentCategory = name;
@@ -643,31 +734,37 @@ public class ManagerCatalogPdfService {
                 uploadBytesToR2(prefix + "/" + filename, rendered.pdfBytes, "application/pdf");
                 pagesVal = rendered.pageCount;
                 sizeMb = Math.round((rendered.pdfBytes.length / (1024.0 * 1024.0)) * 100.0) / 100.0;
+                effectiveFingerprint = asString(c.get("fingerprint"));
+                includeInPublicIndex = true;
                 updatedNames.add(name);
                 job.completedCategories++;
             } else {
                 Map<String, Object> prevC = asMap(prevCats.get(slug));
                 pagesVal = prevC.get("pages") instanceof Number n ? n.intValue() : null;
                 sizeMb = prevC.get("pdf_size_mb") instanceof Number n ? n.doubleValue() : null;
+                effectiveFingerprint = prevC.isEmpty() ? null : asString(prevC.get("fingerprint"));
+                includeInPublicIndex = !prevC.isEmpty();
             }
 
-            Map<String, Object> catEntry = new LinkedHashMap<>();
-            catEntry.put("slug", slug);
-            catEntry.put("name", name);
-            catEntry.put("image", c.get("image"));
-            catEntry.put("filename", filename);
-            catEntry.put("public_url", publicBase() + "/" + prefix + "/" + filename);
-            catEntry.put("products_count", c.get("products_count"));
-            catEntry.put("brands", c.get("brands"));
-            catEntry.put("labels", c.get("labels"));
-            catEntry.put("pages", pagesVal);
-            catEntry.put("pdf_size_mb", sizeMb);
-            catEntry.put("fingerprint", c.get("fingerprint"));
-            finalCategoriesState.put(slug, catEntry);
+            if (includeInPublicIndex) {
+                Map<String, Object> catEntry = new LinkedHashMap<>();
+                catEntry.put("slug", slug);
+                catEntry.put("name", name);
+                catEntry.put("image", c.get("image"));
+                catEntry.put("filename", filename);
+                catEntry.put("public_url", publicBase() + "/" + prefix + "/" + filename);
+                catEntry.put("products_count", c.get("products_count"));
+                catEntry.put("brands", c.get("brands"));
+                catEntry.put("labels", c.get("labels"));
+                catEntry.put("pages", pagesVal);
+                catEntry.put("pdf_size_mb", sizeMb);
+                catEntry.put("fingerprint", effectiveFingerprint);
+                finalCategoriesState.put(slug, catEntry);
 
-            Map<String, Object> publicCat = new LinkedHashMap<>(catEntry);
-            publicCat.remove("fingerprint");
-            categoriesForIndex.add(publicCat);
+                Map<String, Object> publicCat = new LinkedHashMap<>(catEntry);
+                publicCat.remove("fingerprint");
+                categoriesForIndex.add(publicCat);
+            }
         }
 
         // Upload simple visual HTML folder (with category images, NO brands/labels)
@@ -689,21 +786,26 @@ public class ManagerCatalogPdfService {
                 objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(manifest),
                 "application/json; charset=utf-8");
 
-        // Persist state.json in R2 (tracking pdf_cached per product)
+        // Persist state.json in R2 (preserving previous state for unselected categories)
         Map<String, Object> productsState = new LinkedHashMap<>();
         for (Map<String, Object> p : products) {
             String pid = String.valueOf(p.get("id"));
-            String fp = productFingerprint(p);
+            String catSlug = slugify(asString(p.get("category_name")));
             Map<String, Object> prevP = asMap(prevProds.get(pid));
-            boolean isCached = newlyCachedProductIds.contains(pid)
-                    || productPdfMap.containsKey(pid)
-                    || (fp.equals(prevP.get("fingerprint")) && Boolean.TRUE.equals(prevP.get("pdf_cached")));
-            Map<String, Object> ps = new LinkedHashMap<>();
-            ps.put("name", p.get("name"));
-            ps.put("category_name", p.get("category_name"));
-            ps.put("fingerprint", fp);
-            ps.put("pdf_cached", isCached);
-            productsState.put(pid, ps);
+            if (targetSlugs.contains(catSlug)) {
+                String fp = productFingerprint(p);
+                boolean isCached = newlyCachedProductIds.contains(pid)
+                        || productPdfMap.containsKey(pid)
+                        || (fp.equals(prevP.get("fingerprint")) && Boolean.TRUE.equals(prevP.get("pdf_cached")));
+                Map<String, Object> ps = new LinkedHashMap<>();
+                ps.put("name", p.get("name"));
+                ps.put("category_name", p.get("category_name"));
+                ps.put("fingerprint", fp);
+                ps.put("pdf_cached", isCached);
+                productsState.put(pid, ps);
+            } else if (!prevP.isEmpty()) {
+                productsState.put(pid, new LinkedHashMap<>(prevP));
+            }
         }
         Map<String, Object> newState = new LinkedHashMap<>();
         newState.put("env", env);
