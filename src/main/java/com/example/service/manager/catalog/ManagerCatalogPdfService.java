@@ -20,7 +20,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ResponseStatusException;
@@ -31,6 +33,7 @@ import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.model.Delete;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectsRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -274,12 +277,100 @@ public class ManagerCatalogPdfService {
     public Mono<Map<String, Object>> getStatus(String env) {
         String safeEnv = normalizeEnv(env);
         String prefix = r2Prefix(safeEnv);
-        return Mono.zip(fetchEligibleProducts(), readStateFromR2(prefix))
+        return Mono.zip(fetchEligibleProducts(), readStateFromR2(prefix), readIntroMetaFromR2(prefix))
                 .map(tuple -> {
-                    Map<String, Object> resp = buildStatusResponse(safeEnv, prefix, tuple.getT1(), tuple.getT2());
+                    Map<String, Object> resp = buildStatusResponse(safeEnv, prefix, tuple.getT1(), tuple.getT2(), tuple.getT3());
                     resp.put("job", getJobStatus(safeEnv));
                     return resp;
                 });
+    }
+
+    public Mono<Map<String, Object>> uploadIntroPdf(String env, int slot, FilePart file) {
+        if (slot != 1 && slot != 2) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Solo se permite reemplazar la hoja 1 o la hoja 2."));
+        }
+        String safeEnv = normalizeEnv(env);
+        String prefix = r2Prefix(safeEnv);
+
+        return DataBufferUtils.join(file.content())
+                .map(dataBuffer -> {
+                    byte[] bytes = new byte[dataBuffer.readableByteCount()];
+                    dataBuffer.read(bytes);
+                    DataBufferUtils.release(dataBuffer);
+                    return bytes;
+                })
+                .flatMap(bytes -> Mono.fromCallable(() -> {
+                    if (bytes.length == 0) {
+                        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El archivo PDF está vacío.");
+                    }
+                    // Validate PDF with OpenPDF
+                    try (PdfReader reader = new PdfReader(bytes)) {
+                        if (reader.getNumberOfPages() < 1) {
+                            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El PDF no contiene páginas.");
+                        }
+                    } catch (ResponseStatusException rse) {
+                        throw rse;
+                    } catch (Exception e) {
+                        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El archivo no es un PDF válido.");
+                    }
+
+                    String key = prefix + "/intro/page" + slot + ".pdf";
+                    uploadBytesToR2(key, bytes, "application/pdf");
+
+                    Map<String, Object> meta = new LinkedHashMap<>(readIntroMetaSync(prefix));
+                    String nowIso = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+                    if (nowIso.length() > 19) nowIso = nowIso.substring(0, 19);
+
+                    Map<String, Object> slotInfo = new LinkedHashMap<>();
+                    slotInfo.put("slot", slot);
+                    slotInfo.put("custom", true);
+                    slotInfo.put("filename", file.filename() != null && !file.filename().isBlank() ? file.filename() : ("hoja-" + slot + ".pdf"));
+                    slotInfo.put("hash", sha1Bytes(bytes));
+                    slotInfo.put("updated_at", nowIso);
+                    slotInfo.put("url", publicBase() + "/" + key);
+                    meta.put("page" + slot, slotInfo);
+
+                    uploadBytesToR2(
+                            prefix + "/intro/meta.json",
+                            objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(meta),
+                            "application/json; charset=utf-8"
+                    );
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("status", "ok");
+                    out.put("env", safeEnv);
+                    out.put("slot", slot);
+                    out.put("intro_pages", normalizeIntroMeta(prefix, meta));
+                    out.put("message", "Hoja " + slot + " reemplazada correctamente. Las categorías ahora figuran como pendientes.");
+                    return out;
+                }).subscribeOn(Schedulers.boundedElastic()));
+    }
+
+    public Mono<Map<String, Object>> resetIntroPdf(String env, int slot) {
+        if (slot != 1 && slot != 2) {
+            return Mono.error(new ResponseStatusException(HttpStatus.BAD_REQUEST, "Solo se permite restaurar la hoja 1 o la hoja 2."));
+        }
+        String safeEnv = normalizeEnv(env);
+        String prefix = r2Prefix(safeEnv);
+
+        return Mono.fromCallable(() -> {
+            deleteKeyFromR2(prefix + "/intro/page" + slot + ".pdf");
+            Map<String, Object> meta = new LinkedHashMap<>(readIntroMetaSync(prefix));
+            meta.remove("page" + slot);
+            uploadBytesToR2(
+                    prefix + "/intro/meta.json",
+                    objectMapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(meta),
+                    "application/json; charset=utf-8"
+            );
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("status", "ok");
+            out.put("env", safeEnv);
+            out.put("slot", slot);
+            out.put("intro_pages", normalizeIntroMeta(prefix, meta));
+            out.put("message", "Hoja " + slot + " restaurada al diseño por defecto.");
+            return out;
+        }).subscribeOn(Schedulers.boundedElastic());
     }
 
     public Map<String, Object> getJobStatus(String env) {
@@ -383,8 +474,11 @@ public class ManagerCatalogPdfService {
                 Map<String, Object> state = readStateFromR2(prefix).block(Duration.ofSeconds(20));
                 if (state == null) state = new HashMap<>();
                 checkCancelled(job);
+                Map<String, Object> introMeta = readIntroMetaFromR2(prefix).block(Duration.ofSeconds(15));
+                if (introMeta == null) introMeta = new HashMap<>();
+                checkCancelled(job);
 
-                Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, force, cleanSelected, job);
+                Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, introMeta, force, cleanSelected, job);
                 checkCancelled(job);
                 job.summary = summary;
                 if ("up_to_date".equals(summary.get("status"))) {
@@ -464,6 +558,69 @@ public class ManagerCatalogPdfService {
                 .onErrorResume(err -> Mono.just(new HashMap<>()));
     }
 
+    private Mono<Map<String, Object>> readIntroMetaFromR2(String prefix) {
+        GetObjectRequest req = GetObjectRequest.builder()
+                .bucket(bucket)
+                .key(prefix + "/intro/meta.json")
+                .build();
+        return Mono.fromFuture(r2Client.getObject(req, AsyncResponseTransformer.toBytes()))
+                .map(ResponseBytes::asUtf8String)
+                .map(json -> {
+                    try {
+                        return objectMapper.readValue(json, new TypeReference<Map<String, Object>>() {});
+                    } catch (Exception e) {
+                        return new HashMap<String, Object>();
+                    }
+                })
+                .onErrorResume(err -> Mono.just(new HashMap<>()));
+    }
+
+    private Map<String, Object> readIntroMetaSync(String prefix) {
+        byte[] raw = downloadBytesFromR2(prefix + "/intro/meta.json");
+        if (raw == null || raw.length == 0) return new HashMap<>();
+        try {
+            return objectMapper.readValue(raw, new TypeReference<Map<String, Object>>() {});
+        } catch (Exception e) {
+            return new HashMap<>();
+        }
+    }
+
+    private Map<String, Object> normalizeIntroMeta(String prefix, Map<String, Object> rawMeta) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        for (int slot : new int[]{1, 2}) {
+            String key = "page" + slot;
+            Map<String, Object> m = asMap(rawMeta.get(key));
+            boolean custom = Boolean.TRUE.equals(m.get("custom"));
+            Map<String, Object> entry = new LinkedHashMap<>();
+            entry.put("slot", slot);
+            entry.put("custom", custom);
+            entry.put("filename", custom ? asString(m.get("filename")) : ("Por defecto (Hoja " + slot + ")"));
+            entry.put("hash", custom && !asString(m.get("hash")).isEmpty() ? asString(m.get("hash")) : ("default-page" + slot));
+            entry.put("updated_at", custom ? m.get("updated_at") : null);
+            entry.put("url", custom ? (publicBase() + "/" + prefix + "/intro/page" + slot + ".pdf") : null);
+            out.put(key, entry);
+        }
+        return out;
+    }
+
+    private String introSignature(String prefix, Map<String, Object> rawMeta) {
+        Map<String, Object> norm = normalizeIntroMeta(prefix, rawMeta);
+        String h1 = asString(asMap(norm.get("page1")).get("hash"));
+        String h2 = asString(asMap(norm.get("page2")).get("hash"));
+        return "v2-brand-covers|" + h1 + "|" + h2;
+    }
+
+    private void deleteKeyFromR2(String key) {
+        try {
+            DeleteObjectRequest req = DeleteObjectRequest.builder()
+                    .bucket(bucket)
+                    .key(key)
+                    .build();
+            r2Client.deleteObject(req).join();
+        } catch (Exception ignored) {
+        }
+    }
+
     private byte[] downloadBytesFromR2(String key) {
         try {
             GetObjectRequest req = GetObjectRequest.builder()
@@ -521,8 +678,9 @@ public class ManagerCatalogPdfService {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> buildStatusResponse(
-            String env, String prefix, List<Map<String, Object>> products, Map<String, Object> state) {
-        DiffResult diff = computeDiff(products, state, prefix);
+            String env, String prefix, List<Map<String, Object>> products, Map<String, Object> state, Map<String, Object> introMeta) {
+        String introSig = introSignature(prefix, introMeta);
+        DiffResult diff = computeDiff(products, state, prefix, introSig);
         String folderUrl = publicBase() + "/" + prefix + "/index.html";
         int totalPages = diff.categoriesStatus.stream()
                 .mapToInt(c -> c.get("pages") instanceof Number n ? n.intValue() : 0)
@@ -538,6 +696,7 @@ public class ManagerCatalogPdfService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "ok");
         out.put("env", env);
+        out.put("intro_pages", normalizeIntroMeta(prefix, introMeta));
         out.put("folder_url", folderUrl);
         out.put("public_url", folderUrl);
         out.put("last_generated_at", state.get("generated_at"));
@@ -562,10 +721,13 @@ public class ManagerCatalogPdfService {
             String prefix,
             List<Map<String, Object>> products,
             Map<String, Object> state,
+            Map<String, Object> introMeta,
             boolean force,
             List<String> selectedCategories,
             JobProgress job) throws Exception {
-        DiffResult diff = computeDiff(products, state, prefix);
+        String introSig = introSignature(prefix, introMeta);
+        Map<String, Object> normIntro = normalizeIntroMeta(prefix, introMeta);
+        DiffResult diff = computeDiff(products, state, prefix, introSig);
         String folderUrl = publicBase() + "/" + prefix + "/index.html";
 
         Set<String> allValidSlugs = new LinkedHashSet<>();
@@ -704,8 +866,14 @@ public class ManagerCatalogPdfService {
         }
         int renderedProductsCount = productsToRender.size();
 
-        byte[] introPage1 = readClasspathBytes("catalog/page1.jpg");
-        byte[] introPage2 = readClasspathBytes("catalog/page2.jpg");
+        byte[] introPage1Pdf = Boolean.TRUE.equals(asMap(normIntro.get("page1")).get("custom"))
+                ? downloadBytesFromR2(prefix + "/intro/page1.pdf")
+                : null;
+        byte[] introPage2Pdf = Boolean.TRUE.equals(asMap(normIntro.get("page2")).get("custom"))
+                ? downloadBytesFromR2(prefix + "/intro/page2.pdf")
+                : null;
+        byte[] introPage1Jpg = introPage1Pdf == null ? readClasspathBytes("catalog/page1.jpg") : null;
+        byte[] introPage2Jpg = introPage2Pdf == null ? readClasspathBytes("catalog/page2.jpg") : null;
 
         String nowIso = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         if (nowIso.length() > 19) nowIso = nowIso.substring(0, 19);
@@ -729,7 +897,11 @@ public class ManagerCatalogPdfService {
                 job.currentCategory = name;
                 job.phase = "Ensamblando y subiendo " + name + " (" + (job.completedCategories + 1) + "/" + job.totalCategories + ")...";
                 List<Map<String, Object>> catProducts = diff.byCategory.getOrDefault(name, List.of());
-                PdfRenderResult rendered = assembleCategoryPdf(name, catProducts, productPdfMap, introPage1, introPage2);
+                PdfRenderResult rendered = assembleCategoryPdf(
+                        name, catProducts, productPdfMap,
+                        introPage1Pdf, introPage1Jpg,
+                        introPage2Pdf, introPage2Jpg
+                );
                 checkCancelled(job);
                 uploadBytesToR2(prefix + "/" + filename, rendered.pdfBytes, "application/pdf");
                 pagesVal = rendered.pageCount;
@@ -873,8 +1045,10 @@ public class ManagerCatalogPdfService {
             String catName,
             List<Map<String, Object>> catProducts,
             Map<String, byte[]> productPdfMap,
-            byte[] introPage1,
-            byte[] introPage2) throws Exception {
+            byte[] introPage1Pdf,
+            byte[] introPage1Jpg,
+            byte[] introPage2Pdf,
+            byte[] introPage2Jpg) throws Exception {
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
         Document doc = new Document(new Rectangle(PAGE_W, PAGE_H), 0, 0, 0, 0);
@@ -884,14 +1058,27 @@ public class ManagerCatalogPdfService {
         List<PdfReader> openReaders = new ArrayList<>();
         int pages = 0;
         try {
-            // Pages 1 & 2: Canva cover + shipping info
-            if (introPage1 != null) {
-                drawIntroPage(doc, writer, introPage1);
+            // Page 1: custom PDF or default Canva cover
+            if (introPage1Pdf != null && introPage1Pdf.length > 0) {
+                PdfReader r1 = new PdfReader(introPage1Pdf);
+                openReaders.add(r1);
+                drawIntroPdfPage(writer, r1, 1);
+                pages++;
+            } else if (introPage1Jpg != null) {
+                drawIntroPage(doc, writer, introPage1Jpg);
                 pages++;
             }
-            if (introPage2 != null) {
-                doc.newPage();
-                drawIntroPage(doc, writer, introPage2);
+
+            // Page 2: custom PDF or default shipping info
+            if (introPage2Pdf != null && introPage2Pdf.length > 0) {
+                if (pages > 0) doc.newPage();
+                PdfReader r2 = new PdfReader(introPage2Pdf);
+                openReaders.add(r2);
+                drawIntroPdfPage(writer, r2, 1);
+                pages++;
+            } else if (introPage2Jpg != null) {
+                if (pages > 0) doc.newPage();
+                drawIntroPage(doc, writer, introPage2Jpg);
                 pages++;
             }
 
@@ -900,59 +1087,42 @@ public class ManagerCatalogPdfService {
             drawCategoryIndexPage(writer, catName, catProducts);
             pages++;
 
-            // Assemble cached per-product mini-PDFs + register clickable index destinations
-            Set<String> seenBrands = new HashSet<>();
-            Set<String> seenLabels = new HashSet<>();
+            // Group products by brand (preserving brand order; unbranded at the end)
+            Map<String, List<Map<String, Object>>> byBrand = new LinkedHashMap<>();
+            Map<String, String> brandDisplayNames = new LinkedHashMap<>();
+            List<Map<String, Object>> unbranded = new ArrayList<>();
 
             for (Map<String, Object> p : catProducts) {
-                String pid = String.valueOf(p.get("id"));
                 String rawBrand = asString(p.get("brand_name")).trim();
-                List<String> labels = asStringList(p.get("labels"));
-
-                List<String> destinations = new ArrayList<>();
-                if (!rawBrand.isEmpty()) {
-                    String bSlug = slugify(rawBrand);
-                    if (seenBrands.add(bSlug)) destinations.add("brand-" + bSlug);
-                }
-                for (String l : labels) {
-                    String lSlug = slugify(l);
-                    if (seenLabels.add(lSlug)) destinations.add("tag-" + lSlug);
-                }
-
-                byte[] prodPdfBytes = productPdfMap.get(pid);
-                if (prodPdfBytes != null && prodPdfBytes.length > 0) {
-                    PdfReader reader = new PdfReader(prodPdfBytes);
-                    openReaders.add(reader);
-                    int numPages = reader.getNumberOfPages();
-                    for (int pageNum = 1; pageNum <= numPages; pageNum++) {
-                        doc.newPage();
-                        PdfContentByte cb = writer.getDirectContent();
-                        PdfImportedPage imported = writer.getImportedPage(reader, pageNum);
-                        cb.addTemplate(imported, 0, 0);
-                        if (pageNum == 1 && !destinations.isEmpty()) {
-                            registerLocalDestinations(cb, destinations);
-                        }
-                        pages++;
-                    }
+                if (rawBrand.isEmpty()) {
+                    unbranded.add(p);
                 } else {
-                    // Fallback: render directly if somehow missing from map
-                    List<Map<String, Object>> variants = asList(p.get("variants"));
-                    List<List<Map<String, Object>>> toneChunks = chunkList(variants, MAX_TONES_PER_PAGE);
-                    int totalParts = toneChunks.size();
-                    for (int partIdx = 0; partIdx < totalParts; partIdx++) {
-                        doc.newPage();
-                        drawProductPage(
-                                writer,
-                                catName,
-                                p,
-                                toneChunks.get(partIdx),
-                                partIdx + 1,
-                                totalParts,
-                                partIdx == 0 ? destinations : List.of()
-                        );
-                        pages++;
-                    }
+                    String bSlug = slugify(rawBrand);
+                    byBrand.computeIfAbsent(bSlug, k -> new ArrayList<>()).add(p);
+                    brandDisplayNames.putIfAbsent(bSlug, rawBrand);
                 }
+            }
+
+            Set<String> seenLabels = new HashSet<>();
+
+            // Render each brand group with its own Brand Cover Page (target of brand-{slug} index link!)
+            for (Map.Entry<String, List<Map<String, Object>>> brandEntry : byBrand.entrySet()) {
+                String bSlug = brandEntry.getKey();
+                String brandName = brandDisplayNames.get(bSlug);
+                List<Map<String, Object>> brandProducts = brandEntry.getValue();
+
+                doc.newPage();
+                drawBrandCoverPage(writer, catName, brandName, brandProducts.size(), "brand-" + bSlug);
+                pages++;
+
+                for (Map<String, Object> p : brandProducts) {
+                    pages += appendProductToDocument(doc, writer, catName, p, productPdfMap, openReaders, seenLabels);
+                }
+            }
+
+            // Unbranded products (if any) at the end without brand cover
+            for (Map<String, Object> p : unbranded) {
+                pages += appendProductToDocument(doc, writer, catName, p, productPdfMap, openReaders, seenLabels);
             }
 
             doc.close();
@@ -966,6 +1136,113 @@ public class ManagerCatalogPdfService {
         }
 
         return new PdfRenderResult(baos.toByteArray(), pages);
+    }
+
+    private int appendProductToDocument(
+            Document doc,
+            PdfWriter writer,
+            String catName,
+            Map<String, Object> p,
+            Map<String, byte[]> productPdfMap,
+            List<PdfReader> openReaders,
+            Set<String> seenLabels) throws Exception {
+
+        String pid = String.valueOf(p.get("id"));
+        List<String> labels = asStringList(p.get("labels"));
+        List<String> destinations = new ArrayList<>();
+        for (String l : labels) {
+            String lSlug = slugify(l);
+            if (seenLabels.add(lSlug)) destinations.add("tag-" + lSlug);
+        }
+
+        int addedPages = 0;
+        byte[] prodPdfBytes = productPdfMap.get(pid);
+        if (prodPdfBytes != null && prodPdfBytes.length > 0) {
+            PdfReader reader = new PdfReader(prodPdfBytes);
+            openReaders.add(reader);
+            int numPages = reader.getNumberOfPages();
+            for (int pageNum = 1; pageNum <= numPages; pageNum++) {
+                doc.newPage();
+                PdfContentByte cb = writer.getDirectContent();
+                PdfImportedPage imported = writer.getImportedPage(reader, pageNum);
+                cb.addTemplate(imported, 0, 0);
+                if (pageNum == 1 && !destinations.isEmpty()) {
+                    registerLocalDestinations(cb, destinations);
+                }
+                addedPages++;
+            }
+        } else {
+            List<Map<String, Object>> variants = asList(p.get("variants"));
+            List<List<Map<String, Object>>> toneChunks = chunkList(variants, MAX_TONES_PER_PAGE);
+            int totalParts = toneChunks.size();
+            for (int partIdx = 0; partIdx < totalParts; partIdx++) {
+                doc.newPage();
+                drawProductPage(
+                        writer,
+                        catName,
+                        p,
+                        toneChunks.get(partIdx),
+                        partIdx + 1,
+                        totalParts,
+                        partIdx == 0 ? destinations : List.of()
+                );
+                addedPages++;
+            }
+        }
+        return addedPages;
+    }
+
+    private void drawIntroPdfPage(PdfWriter writer, PdfReader reader, int pageNum) {
+        PdfContentByte cb = writer.getDirectContent();
+        fillRect(cb, 0, 0, PAGE_W, PAGE_H, Color.WHITE);
+        Rectangle srcSize = reader.getPageSizeWithRotation(pageNum);
+        float srcW = srcSize.getWidth();
+        float srcH = srcSize.getHeight();
+        float scale = Math.min(PAGE_W / srcW, PAGE_H / srcH);
+        float drawW = srcW * scale;
+        float drawH = srcH * scale;
+        float offsetX = (PAGE_W - drawW) / 2f;
+        float offsetY = (PAGE_H - drawH) / 2f;
+        PdfImportedPage imported = writer.getImportedPage(reader, pageNum);
+        cb.addTemplate(imported, scale, 0, 0, scale, offsetX, offsetY);
+    }
+
+    private void drawBrandCoverPage(
+            PdfWriter writer,
+            String catName,
+            String brandName,
+            int productsCount,
+            String brandDestination) throws Exception {
+        PdfContentByte cb = writer.getDirectContent();
+        fillRect(cb, 0, 0, PAGE_W, PAGE_H, BG_CREAM_PINK);
+        fillRect(cb, 0, PAGE_H - 16f, PAGE_W, 16f, PINK_STRONG);
+        fillRect(cb, 0, 0, PAGE_W, 16f, PINK_STRONG);
+
+        // Register internal destination on the brand cover page
+        if (brandDestination != null && !brandDestination.isBlank()) {
+            registerLocalDestinations(cb, List.of(brandDestination));
+        }
+
+        float cardW = 440f;
+        float cardH = 340f;
+        float cardX = (PAGE_W - cardW) / 2f;
+        float cardY = (PAGE_H - cardH) / 2f;
+        fillRoundRect(cb, cardX, cardY, cardW, cardH, 22f, Color.WHITE, PINK_BAR, 3f);
+
+        Font fEyebrow = new Font(Font.HELVETICA, 12, Font.BOLD, PINK_STRONG);
+        Font fBrand = new Font(Font.HELVETICA, 36, Font.BOLD, TEXT_DARK);
+        Font fCat = new Font(Font.HELVETICA, 14, Font.BOLD, PINK_TEXT_DARK);
+        Font fCount = new Font(Font.HELVETICA, 13, Font.NORMAL, TEXT_MUTED);
+
+        drawTextBox(cb, "MARCA", fEyebrow, cardX + 24, cardY + cardH - 64, cardW - 48, 24, Element.ALIGN_CENTER);
+        fillRoundRect(cb, (PAGE_W - 90f) / 2f, cardY + cardH - 80, 90f, 3f, 1.5f, PINK_STRONG, null, 0);
+        drawTextBox(cb, brandName.toUpperCase(Locale.ROOT), fBrand, cardX + 28, cardY + 108, cardW - 56, 130, Element.ALIGN_CENTER);
+        drawTextBox(cb, catName, fCat, cardX + 24, cardY + 66, cardW - 48, 26, Element.ALIGN_CENTER);
+        String countTxt = productsCount + (productsCount == 1 ? " producto disponible" : " productos disponibles");
+        drawTextBox(cb, countTxt, fCount, cardX + 24, cardY + 34, cardW - 48, 24, Element.ALIGN_CENTER);
+
+        Font fFooter = new Font(Font.HELVETICA, 12, Font.BOLD, PINK_STRONG);
+        drawTextBox(cb, "Glossy.pe · " + catName, fFooter, 20, 26, PAGE_W - 40, 20, Element.ALIGN_CENTER);
     }
 
     private void registerLocalDestinations(PdfContentByte cb, List<String> destinations) throws Exception {
@@ -1427,106 +1704,226 @@ public class ManagerCatalogPdfService {
         }
     }
 
-    // ── Simple Visual Folder HTML (ONLY category image + name + count + size) ─
+    // ── Mobile-First Compact List HTML (matching Order Guest card style) ─────
 
     private String buildSimpleFolderHtml(String env, List<Map<String, Object>> categories, String updatedAt) {
         StringBuilder cards = new StringBuilder();
         for (Map<String, Object> c : categories) {
-            String name = escHtml(asString(c.get("name")));
+            String rawName = asString(c.get("name"));
+            String name = escHtml(rawName);
+            String searchKey = escHtml(rawName.toLowerCase(Locale.ROOT));
             String filename = escHtml(asString(c.get("filename")));
             String img = asString(c.get("image"));
             int count = c.get("products_count") instanceof Number n ? n.intValue() : 0;
-            String sizeStr = c.get("pdf_size_mb") != null ? c.get("pdf_size_mb") + " MB" : "PDF";
+            String sizePart = c.get("pdf_size_mb") != null ? " · " + c.get("pdf_size_mb") + " MB" : "";
 
             String mediaHtml = !img.isEmpty()
-                    ? "<img src=\"" + escHtml(img) + "\" alt=\"" + name + "\" loading=\"lazy\" />"
-                    : "<div class=\"no-thumb\">✨</div>";
+                    ? "<img class=\"thumb\" src=\"" + escHtml(img) + "\" alt=\"" + name + "\" width=\"56\" height=\"56\" loading=\"lazy\" decoding=\"async\" />"
+                    : "<div class=\"thumb thumb-empty\">✨</div>";
 
             cards.append("""
-                    <a class="card" href="%s?v=%s" target="_blank" rel="noopener">
-                      <div class="thumb">
+                    <a class="card" data-name="%s" href="%s?v=%s" target="_blank" rel="noopener">
+                      <div class="card-left">
                         %s
-                        <span class="size-badge">%s</span>
+                        <div class="info">
+                          <h2>%s</h2>
+                          <p class="meta">%d %s%s</p>
+                        </div>
                       </div>
-                      <div class="card-body">
-                        <h2>%s</h2>
-                        <p class="count">%d %s</p>
-                        <div class="cta">Ver catálogo PDF →</div>
-                      </div>
+                      <span class="cta">Ver PDF →</span>
                     </a>
                     """.formatted(
-                    filename, escHtml(updatedAt), mediaHtml, escHtml(sizeStr),
-                    name, count, count == 1 ? "producto" : "productos"
+                    searchKey, filename, escHtml(updatedAt), mediaHtml,
+                    name, count, count == 1 ? "producto" : "productos", escHtml(sizePart)
             ));
         }
 
-        String devBadge = !"prod".equals(env) ? "<span class=\"dev-badge\">DESARROLLO</span>" : "";
+        String displayDate = formatDisplayDate(updatedAt);
+        String devBadge = !"prod".equals(env) ? "<span class=\"dev-badge\">DEV</span>" : "";
+        String searchBox = categories.size() > 4
+                ? """
+                  <div class="search-wrap">
+                    <input id="cat-search" type="search" placeholder="Buscar categoría..." autocomplete="off" aria-label="Buscar categoría" />
+                  </div>
+                  """
+                : "";
+
         String template = """
                 <!DOCTYPE html>
                 <html lang="es">
                 <head>
                 <meta charset="utf-8" />
-                <meta name="viewport" content="width=device-width, initial-scale=1" />
-                <title>Catálogo Glossy</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+                <meta name="theme-color" content="#FFFFFF" />
+                <title>Catálogo Glossy.pe</title>
                 <style>
-                  * { box-sizing: border-box; }
+                  :root {
+                    --bg: #F9FAFB;
+                    --card: #FFFFFF;
+                    --border: #E5E7EB;
+                    --border-hover: #D1D5DB;
+                    --ink: #1F2937;
+                    --muted: #6B7280;
+                    --pink: #E11D74;
+                    --pink-soft: #FFF1F6;
+                    --pink-border: #FBCFE8;
+                  }
+                  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+                  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); }
                   body {
-                    margin: 0; background: #FFF8FA; color: #222;
                     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+                    min-height: 100vh;
+                    padding-bottom: calc(28px + env(safe-area-inset-bottom, 0px));
                   }
-                  .wrap { max-width: 960px; margin: 0 auto; padding: 28px 16px 56px; }
-                  header { text-align: center; margin-bottom: 28px; }
-                  .eyebrow { font-size: 12px; font-weight: 800; letter-spacing: 0.16em; color: #F14C8F; text-transform: uppercase; }
-                  h1 { margin: 6px 0 6px; font-size: 32px; font-weight: 900; color: #1F2937; }
-                  .sub { margin: 0; font-size: 14px; color: #6B7280; }
-                  .dev-badge { display: inline-block; margin-left: 8px; background: #F59E0B; color: #fff; font-size: 11px; padding: 3px 8px; border-radius: 999px; vertical-align: middle; }
-                  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 18px; }
+                  .topbar {
+                    position: sticky; top: 0; z-index: 20;
+                    background: rgba(255, 255, 255, 0.95);
+                    backdrop-filter: blur(8px);
+                    border-bottom: 1px solid var(--border);
+                    padding: calc(10px + env(safe-area-inset-top, 0px)) 14px 10px;
+                  }
+                  .topbar-inner {
+                    max-width: 672px; margin: 0 auto;
+                    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+                  }
+                  .eyebrow {
+                    margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.08em;
+                    text-transform: uppercase; color: var(--pink);
+                    display: flex; align-items: center; gap: 6px;
+                  }
+                  .dev-badge {
+                    background: #F59E0B; color: #fff; font-size: 10px;
+                    padding: 1px 6px; border-radius: 4px; letter-spacing: 0.04em;
+                  }
+                  h1 {
+                    margin: 2px 0 0; font-size: 16px; font-weight: 800; color: var(--ink);
+                  }
+                  .count-pill {
+                    flex-shrink: 0; font-size: 11px; font-weight: 600; color: var(--muted);
+                    background: #F3F4F6; border: 1px solid var(--border);
+                    padding: 4px 9px; border-radius: 6px;
+                  }
+                  .wrap { max-width: 672px; margin: 0 auto; padding: 12px 12px 32px; }
+                  .search-wrap { margin-bottom: 10px; }
+                  .search-wrap input {
+                    width: 100%; height: 38px; padding: 0 12px;
+                    border-radius: 8px; border: 1px solid var(--border);
+                    background: var(--card); font-size: 13.5px; color: var(--ink); outline: none;
+                  }
+                  .search-wrap input:focus { border-color: var(--pink); }
+                  .list { display: flex; flex-direction: column; gap: 8px; }
                   .card {
-                    display: flex; flex-direction: column; overflow: hidden;
-                    background: #fff; border: 2px solid #FFDDE4; border-radius: 20px;
-                    text-decoration: none; color: inherit; transition: transform .15s, box-shadow .15s, border-color .15s;
+                    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+                    width: 100%; padding: 9px 10px;
+                    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+                    text-decoration: none; color: inherit;
+                    transition: border-color 0.14s ease, background-color 0.14s ease, transform 0.1s ease;
                   }
-                  .card:hover { transform: translateY(-3px); border-color: #F14C8F; box-shadow: 0 10px 24px rgba(241,76,143,.14); }
+                  .card:active { transform: scale(0.99); background: #FAFAFA; border-color: var(--border-hover); }
+                  @media (hover: hover) {
+                    .card:hover { border-color: var(--border-hover); background: #FFFFFF; }
+                  }
+                  .card-left {
+                    display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1;
+                  }
                   .thumb {
-                    position: relative; width: 100%; aspect-ratio: 16 / 10;
-                    background: #FFF0F5; overflow: hidden; display: flex; align-items: center; justify-content: center;
+                    width: 52px; height: 52px; flex-shrink: 0;
+                    border-radius: 6px; object-fit: cover; display: block;
+                    border: 1px solid #F3F4F6; background: #F9FAFB;
                   }
-                  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-                  .no-thumb { font-size: 36px; opacity: 0.45; }
-                  .size-badge {
-                    position: absolute; right: 10px; top: 10px;
-                    font-size: 11px; font-weight: 700; background: rgba(255,255,255,0.92); color: #374151;
-                    padding: 4px 10px; border-radius: 999px; box-shadow: 0 2px 6px rgba(0,0,0,.08);
+                  .thumb-empty {
+                    display: flex; align-items: center; justify-content: center;
+                    font-size: 20px; border: 1px solid var(--border);
                   }
-                  .card-body { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 4px; flex: 1; }
-                  .card h2 { margin: 0; font-size: 18px; font-weight: 800; color: #111827; }
-                  .count { margin: 0; font-size: 13px; color: #6B7280; }
-                  .cta { margin-top: auto; padding-top: 10px; font-size: 13px; font-weight: 800; color: #F14C8F; }
-                  footer { text-align: center; margin-top: 34px; font-size: 12px; color: #9CA3AF; }
+                  .info { min-width: 0; flex: 1; }
+                  .info h2 {
+                    margin: 0; font-size: 13.5px; font-weight: 700; line-height: 1.25; color: var(--ink);
+                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                  }
+                  .meta {
+                    margin: 3px 0 0; font-size: 11.5px; color: var(--muted); font-weight: 500;
+                  }
+                  .cta {
+                    flex-shrink: 0; white-space: nowrap;
+                    font-size: 11.5px; font-weight: 700; color: var(--pink);
+                    background: var(--pink-soft); border: 1px solid var(--pink-border);
+                    padding: 6px 10px; border-radius: 6px;
+                  }
+                  @media (min-width: 640px) {
+                    .wrap { padding: 16px 16px 40px; }
+                    .card { padding: 11px 12px; gap: 14px; }
+                    .thumb { width: 56px; height: 56px; }
+                    .info h2 { font-size: 14.5px; }
+                    .meta { font-size: 12px; }
+                    .cta { font-size: 12px; padding: 7px 12px; }
+                  }
+                  .empty { display: none; text-align: center; padding: 24px 12px; color: var(--muted); font-size: 13px; }
+                  footer {
+                    text-align: center; margin-top: 22px; font-size: 11px; color: #9CA3AF;
+                  }
+                  footer a { color: var(--pink); font-weight: 600; text-decoration: none; }
                 </style>
                 </head>
                 <body>
-                <div class="wrap">
-                  <header>
-                    <div class="eyebrow">Glossy.pe · Catálogo Oficial {{DEV_BADGE}}</div>
-                    <h1>Catálogo por Categorías</h1>
-                    <p class="sub">Elige una categoría para abrir su catálogo PDF</p>
-                  </header>
-                  <div class="grid">{{CARDS}}</div>
-                  <footer>Actualizado: {{UPDATED_AT}} · Glossy.pe</footer>
-                </div>
+                <header class="topbar">
+                  <div class="topbar-inner">
+                    <div>
+                      <p class="eyebrow">Glossy.pe {{DEV_BADGE}}</p>
+                      <h1>Catálogo por Categorías</h1>
+                    </div>
+                    <span class="count-pill">{{CAT_COUNT}}</span>
+                  </div>
+                </header>
+                <main class="wrap">
+                  {{SEARCH_BOX}}
+                  <div class="list" id="cat-list">{{CARDS}}</div>
+                  <p class="empty" id="cat-empty">No encontramos esa categoría.</p>
+                  <footer><a href="https://glossy.pe" target="_blank" rel="noopener">glossy.pe</a> · Actualizado {{UPDATED_AT}}</footer>
+                </main>
+                <script>
+                  (function () {
+                    var input = document.getElementById('cat-search');
+                    if (!input) return;
+                    var cards = Array.prototype.slice.call(document.querySelectorAll('#cat-list .card'));
+                    var empty = document.getElementById('cat-empty');
+                    input.addEventListener('input', function () {
+                      var q = (input.value || '').trim().toLowerCase();
+                      var shown = 0;
+                      cards.forEach(function (el) {
+                        var match = !q || (el.getAttribute('data-name') || '').indexOf(q) !== -1;
+                        el.style.display = match ? '' : 'none';
+                        if (match) shown++;
+                      });
+                      if (empty) empty.style.display = shown === 0 ? 'block' : 'none';
+                    });
+                  })();
+                </script>
                 </body>
                 </html>
                 """;
+        String catCountText = categories.size() + (categories.size() == 1 ? " categoría" : " categorías");
         return template
                 .replace("{{DEV_BADGE}}", devBadge)
+                .replace("{{CAT_COUNT}}", escHtml(catCountText))
+                .replace("{{SEARCH_BOX}}", searchBox)
                 .replace("{{CARDS}}", cards.toString())
-                .replace("{{UPDATED_AT}}", escHtml(updatedAt));
+                .replace("{{UPDATED_AT}}", escHtml(displayDate));
+    }
+
+    private String formatDisplayDate(String iso) {
+        if (iso == null || iso.isBlank()) return "";
+        try {
+            LocalDateTime dt = LocalDateTime.parse(iso.length() > 19 ? iso.substring(0, 19) : iso);
+            return dt.format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm"));
+        } catch (Exception e) {
+            return iso;
+        }
     }
 
     // ── Helpers & Diff Computation ───────────────────────────────────────────
 
-    private DiffResult computeDiff(List<Map<String, Object>> products, Map<String, Object> state, String prefix) {
+    private DiffResult computeDiff(List<Map<String, Object>> products, Map<String, Object> state, String prefix, String introSig) {
         Map<String, List<Map<String, Object>>> byCat = new LinkedHashMap<>();
         for (Map<String, Object> p : products) {
             byCat.computeIfAbsent(asString(p.get("category_name")), k -> new ArrayList<>()).add(p);
@@ -1582,7 +1979,7 @@ public class ManagerCatalogPdfService {
             List<Map<String, Object>> catProducts = e.getValue();
             String slug = slugify(catName);
             String filename = slug + ".pdf";
-            String catFp = categoryFingerprint(catProducts);
+            String catFp = categoryFingerprint(catProducts, introSig);
             Map<String, Object> prevCat = asMap(prevCats.get(slug));
             boolean needsUpdate = prevCat.isEmpty() || !catFp.equals(prevCat.get("fingerprint"));
             if (needsUpdate) dirtySlugs.add(slug);
@@ -1641,9 +2038,10 @@ public class ManagerCatalogPdfService {
         }
     }
 
-    private String categoryFingerprint(List<Map<String, Object>> catProducts) {
+    private String categoryFingerprint(List<Map<String, Object>> catProducts, String introSig) {
         try {
             StringBuilder sb = new StringBuilder();
+            sb.append(introSig == null ? "" : introSig).append("|");
             if (!catProducts.isEmpty()) sb.append(asString(catProducts.get(0).get("category_image"))).append("|");
             for (Map<String, Object> p : catProducts) {
                 sb.append(p.get("id")).append(":").append(productFingerprint(p)).append(";");
@@ -1655,8 +2053,12 @@ public class ManagerCatalogPdfService {
     }
 
     private String sha1(String input) throws Exception {
+        return sha1Bytes(input.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private String sha1Bytes(byte[] bytes) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-1");
-        byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+        byte[] digest = md.digest(bytes);
         StringBuilder sb = new StringBuilder();
         for (byte b : digest) sb.append(String.format("%02x", b));
         return sb.toString();
