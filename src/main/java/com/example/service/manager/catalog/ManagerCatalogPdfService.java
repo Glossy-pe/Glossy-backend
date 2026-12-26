@@ -14,6 +14,8 @@ import com.lowagie.text.pdf.ColumnText;
 import com.lowagie.text.pdf.PdfContentByte;
 import com.lowagie.text.pdf.PdfGState;
 import com.lowagie.text.pdf.PdfWriter;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.r2dbc.core.DatabaseClient;
@@ -53,9 +55,12 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Service
 public class ManagerCatalogPdfService {
+
+    private static final Logger log = LoggerFactory.getLogger(ManagerCatalogPdfService.class);
 
     private static final float PAGE_W = 540f;
     private static final float PAGE_H = 960f;
@@ -168,6 +173,54 @@ public class ManagerCatalogPdfService {
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
     private final ConcurrentHashMap<String, byte[]> jpegCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, JobProgress> jobs = new ConcurrentHashMap<>();
+    private final ExecutorService jobExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "catalog-pdf-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private static final class JobProgress {
+        final String jobId;
+        final String env;
+        volatile String status; // IDLE, RUNNING, COMPLETED, UP_TO_DATE, FAILED
+        volatile String phase;
+        volatile String currentCategory;
+        volatile int completedCategories;
+        volatile int totalCategories;
+        volatile int downloadedImages;
+        volatile int totalImages;
+        volatile String startedAt;
+        volatile String finishedAt;
+        volatile String error;
+        volatile Map<String, Object> summary;
+
+        JobProgress(String env) {
+            this.jobId = UUID.randomUUID().toString();
+            this.env = env;
+            this.status = "RUNNING";
+            this.phase = "Iniciando generación de catálogo...";
+            this.startedAt = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+        }
+
+        Map<String, Object> toMap() {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("job_id", jobId);
+            m.put("env", env);
+            m.put("status", status);
+            m.put("phase", phase);
+            m.put("current_category", currentCategory);
+            m.put("completed_categories", completedCategories);
+            m.put("total_categories", totalCategories);
+            m.put("downloaded_images", downloadedImages);
+            m.put("total_images", totalImages);
+            m.put("started_at", startedAt);
+            m.put("finished_at", finishedAt);
+            m.put("error", error);
+            m.put("summary", summary);
+            return m;
+        }
+    }
 
     @Value("${cloudflare.r2.bucket:glossyr2}")
     private String bucket;
@@ -199,16 +252,87 @@ public class ManagerCatalogPdfService {
         String safeEnv = normalizeEnv(env);
         String prefix = r2Prefix(safeEnv);
         return Mono.zip(fetchEligibleProducts(), readStateFromR2(prefix))
-                .map(tuple -> buildStatusResponse(safeEnv, prefix, tuple.getT1(), tuple.getT2()));
+                .map(tuple -> {
+                    Map<String, Object> resp = buildStatusResponse(safeEnv, prefix, tuple.getT1(), tuple.getT2());
+                    resp.put("job", getJobStatus(safeEnv));
+                    return resp;
+                });
+    }
+
+    public Map<String, Object> getJobStatus(String env) {
+        String safeEnv = normalizeEnv(env);
+        JobProgress job = jobs.get(safeEnv);
+        if (job == null) {
+            Map<String, Object> idle = new LinkedHashMap<>();
+            idle.put("env", safeEnv);
+            idle.put("status", "IDLE");
+            idle.put("phase", "");
+            idle.put("completed_categories", 0);
+            idle.put("total_categories", 0);
+            idle.put("downloaded_images", 0);
+            idle.put("total_images", 0);
+            return idle;
+        }
+        return job.toMap();
+    }
+
+    public Mono<Map<String, Object>> startGeneration(String env, boolean force) {
+        String safeEnv = normalizeEnv(env);
+        String prefix = r2Prefix(safeEnv);
+
+        JobProgress existing = jobs.get(safeEnv);
+        if (existing != null && "RUNNING".equals(existing.status)) {
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("status", "RUNNING");
+            resp.put("message", "Ya hay una generación en curso.");
+            resp.put("job", existing.toMap());
+            return Mono.just(resp);
+        }
+
+        JobProgress job = new JobProgress(safeEnv);
+        jobs.put(safeEnv, job);
+
+        jobExecutor.submit(() -> {
+            try {
+                job.phase = "Consultando productos y estado actual...";
+                List<Map<String, Object>> products = fetchEligibleProducts().block(Duration.ofSeconds(30));
+                if (products == null) products = List.of();
+                Map<String, Object> state = readStateFromR2(prefix).block(Duration.ofSeconds(20));
+                if (state == null) state = new HashMap<>();
+
+                Map<String, Object> summary = runGeneration(safeEnv, prefix, products, state, force, job);
+                job.summary = summary;
+                if ("up_to_date".equals(summary.get("status"))) {
+                    job.status = "UP_TO_DATE";
+                    job.phase = "Todas las categorías ya estaban al día.";
+                } else {
+                    job.status = "COMPLETED";
+                    job.phase = "Catálogo PDF actualizado y publicado en R2.";
+                }
+            } catch (Throwable t) {
+                log.error("Error generando catálogo PDF (env={}, force={})", safeEnv, force, t);
+                Throwable root = t;
+                while (root.getCause() != null && root.getCause() != root) {
+                    root = root.getCause();
+                }
+                String msg = root.getMessage();
+                job.status = "FAILED";
+                job.phase = "Error durante la generación";
+                job.error = root.getClass().getSimpleName() + (msg != null && !msg.isBlank() ? ": " + msg : "");
+            } finally {
+                job.finishedAt = LocalDateTime.now().format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            }
+        });
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("status", "RUNNING");
+        resp.put("message", "Generación iniciada en segundo plano.");
+        resp.put("job", job.toMap());
+        return Mono.just(resp);
     }
 
     public Mono<Map<String, Object>> generate(String env, boolean force) {
-        String safeEnv = normalizeEnv(env);
-        String prefix = r2Prefix(safeEnv);
-        return Mono.zip(fetchEligibleProducts(), readStateFromR2(prefix))
-                .flatMap(tuple -> Mono.fromCallable(() ->
-                        runGeneration(safeEnv, prefix, tuple.getT1(), tuple.getT2(), force)
-                ).subscribeOn(Schedulers.boundedElastic()));
+        return startGeneration(env, force);
     }
 
     // ── DB & R2 I/O ──────────────────────────────────────────────────────────
@@ -295,7 +419,7 @@ public class ManagerCatalogPdfService {
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> runGeneration(
-            String env, String prefix, List<Map<String, Object>> products, Map<String, Object> state, boolean force) throws Exception {
+            String env, String prefix, List<Map<String, Object>> products, Map<String, Object> state, boolean force, JobProgress job) throws Exception {
         DiffResult diff = computeDiff(products, state, prefix);
         String folderUrl = publicBase() + "/" + prefix + "/index.html";
 
@@ -324,6 +448,9 @@ public class ManagerCatalogPdfService {
             return upToDate;
         }
 
+        job.totalCategories = targetSlugs.size();
+        job.completedCategories = 0;
+
         // Prefetch images only for categories being regenerated
         Set<String> urlsToFetch = new LinkedHashSet<>();
         for (Map.Entry<String, List<Map<String, Object>>> entry : diff.byCategory.entrySet()) {
@@ -337,7 +464,8 @@ public class ManagerCatalogPdfService {
                 }
             }
         }
-        prefetchImages(urlsToFetch);
+        job.phase = "Descargando y optimizando imágenes...";
+        prefetchImages(urlsToFetch, job);
 
         byte[] introPage1 = readClasspathBytes("catalog/page1.jpg");
         byte[] introPage2 = readClasspathBytes("catalog/page2.jpg");
@@ -358,12 +486,15 @@ public class ManagerCatalogPdfService {
             Double sizeMb;
 
             if (targetSlugs.contains(slug)) {
+                job.currentCategory = name;
+                job.phase = "Generando y subiendo " + name + " (" + (job.completedCategories + 1) + "/" + job.totalCategories + ")...";
                 List<Map<String, Object>> catProducts = diff.byCategory.getOrDefault(name, List.of());
                 PdfRenderResult rendered = renderCategoryPdf(name, catProducts, introPage1, introPage2);
                 uploadBytesToR2(prefix + "/" + filename, rendered.pdfBytes, "application/pdf");
                 pagesVal = rendered.pageCount;
                 sizeMb = Math.round((rendered.pdfBytes.length / (1024.0 * 1024.0)) * 100.0) / 100.0;
                 updatedNames.add(name);
+                job.completedCategories++;
             } else {
                 Map<String, Object> prevC = asMap(prevCats.get(slug));
                 pagesVal = prevC.get("pages") instanceof Number n ? n.intValue() : null;
@@ -390,6 +521,8 @@ public class ManagerCatalogPdfService {
         }
 
         // Upload simple visual HTML folder (with category images, NO brands/labels)
+        job.currentCategory = null;
+        job.phase = "Publicando carpeta visual y estado en Cloudflare R2...";
         String indexHtml = buildSimpleFolderHtml(env, categoriesForIndex, nowIso);
         uploadBytesToR2(prefix + "/index.html", indexHtml.getBytes(StandardCharsets.UTF_8), "text/html; charset=utf-8");
 
@@ -859,19 +992,28 @@ public class ManagerCatalogPdfService {
 
     // ── Image Fetch & JPEG Compression ───────────────────────────────────────
 
-    private void prefetchImages(Set<String> urls) {
+    private void prefetchImages(Set<String> urls, JobProgress job) {
         List<String> toDownload = urls.stream()
                 .filter(u -> u != null && !u.isBlank() && !jpegCache.containsKey(u))
                 .toList();
+        job.totalImages = toDownload.size();
+        job.downloadedImages = 0;
         if (toDownload.isEmpty()) return;
 
-        ExecutorService pool = Executors.newFixedThreadPool(12);
+        AtomicInteger done = new AtomicInteger(0);
+        ExecutorService pool = Executors.newFixedThreadPool(8);
         try {
             List<Future<?>> futures = new ArrayList<>();
             for (String url : toDownload) {
                 futures.add(pool.submit(() -> {
-                    byte[] jpg = downloadAndCompressToJpeg(url);
-                    if (jpg != null) jpegCache.put(url, jpg);
+                    try {
+                        byte[] jpg = downloadAndCompressToJpeg(url);
+                        if (jpg != null) jpegCache.put(url, jpg);
+                    } finally {
+                        int count = done.incrementAndGet();
+                        job.downloadedImages = count;
+                        job.phase = "Descargando imágenes (" + count + "/" + toDownload.size() + ")...";
+                    }
                 }));
             }
             for (Future<?> f : futures) {

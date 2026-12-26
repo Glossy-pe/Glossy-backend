@@ -21,10 +21,15 @@ public class ManagerCatalogPdfController {
         return catalogPdfService.getStatus(env);
     }
 
+    @GetMapping("/job")
+    public Mono<Map<String, Object>> getJobStatus(@RequestParam(defaultValue = "prod") String env) {
+        return Mono.just(catalogPdfService.getJobStatus(env));
+    }
+
     @PostMapping("/generate")
     public Mono<Map<String, Object>> generate(
             @RequestParam(defaultValue = "prod") String env,
             @RequestParam(defaultValue = "false") boolean force) {
-        return catalogPdfService.generate(env, force);
+        return catalogPdfService.startGeneration(env, force);
     }
 }
