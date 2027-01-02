@@ -10,14 +10,16 @@ COPY src ./src
 RUN mvn clean package -DskipTests
 
 # ---------- STAGE 2: Runtime ----------
-FROM eclipse-temurin:17-jre
+FROM eclipse-temurin:17-jre-alpine
+
+RUN apk add --no-cache fontconfig ttf-dejavu
 
 WORKDIR /app
 
-ENV GLOSSY_OAUTH_JWKS_URI=http://oauth2-service:9000/oauth2/jwks
+ENV JAVA_OPTS="-XX:+UseSerialGC -Xms64m -Xmx256m -XX:MaxMetaspaceSize=128m -Xss256k -Djava.awt.headless=true"
 
 COPY --from=build /app/target/*.jar app.jar
 
 EXPOSE 8080
 
-ENTRYPOINT ["java","-Djava.awt.headless=true","-jar","app.jar"]
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar app.jar"]
