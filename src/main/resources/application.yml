@@ -3,15 +3,21 @@ spring:
     url: r2dbc:postgresql://${DB_HOST}:${DB_PORT}/${DB_NAME}
     username: ${DB_USER}
     password: ${DB_PASSWORD}
+    pool:
+      initial-size: 2
+      max-size: 6
+      max-idle-time: 10m
   sql:
     init:
       mode: never
   webflux:
     base-path: /api
 
+google:
+  client-id: ${GOOGLE_CLIENT_ID:571000702808-b5uvvvelnaff0hbhkfrctitkr6rc7kse.apps.googleusercontent.com}
+
 security:
-  jwt:
-    jwk-set-uri: ${GLOSSY_OAUTH_JWKS_URI:http://localhost:9000/oauth2/jwks}
+  token-ttl-days: ${GLOSSY_TOKEN_TTL_DAYS:365}
   manager-emails: ${GLOSSY_MANAGER_EMAILS:ricardoyalico26@gmail.com,rominagamarra615@gmail.com,ricardo27@gmail.com}
 
 cors:
