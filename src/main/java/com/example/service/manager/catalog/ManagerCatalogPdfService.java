@@ -1688,14 +1688,23 @@ public class ManagerCatalogPdfService {
     }
 
     private byte[] downloadAndCompressToJpeg(String url) {
-        byte[] direct = fetchAndConvertToJpeg(url);
-        if (direct != null) return direct;
+        String cfJpegUrl = buildJpegFallbackUrl(url);
+        boolean preferTranscodedFirst = cfJpegUrl != null
+                && url != null
+                && url.toLowerCase(Locale.ROOT).endsWith(".webp");
 
-        // Fallback via Cloudflare Image Resizing or Cloudinary JPEG transcoding (handles AVIF/HEIC/tricky WebP/CMYK)
-        String fallbackUrl = buildJpegFallbackUrl(url);
-        if (fallbackUrl != null && !fallbackUrl.equals(url)) {
-            byte[] transcoded = fetchAndConvertToJpeg(fallbackUrl);
+        if (preferTranscodedFirst) {
+            byte[] transcoded = fetchAndConvertToJpeg(cfJpegUrl);
             if (transcoded != null) return transcoded;
+            byte[] direct = fetchAndConvertToJpeg(url);
+            if (direct != null) return direct;
+        } else {
+            byte[] direct = fetchAndConvertToJpeg(url);
+            if (direct != null) return direct;
+            if (cfJpegUrl != null && !cfJpegUrl.equals(url)) {
+                byte[] transcoded = fetchAndConvertToJpeg(cfJpegUrl);
+                if (transcoded != null) return transcoded;
+            }
         }
         log.warn("No se pudo descargar/decodificar imagen para catálogo PDF: {}", url);
         return null;
@@ -1703,13 +1712,22 @@ public class ManagerCatalogPdfService {
 
     private String buildJpegFallbackUrl(String url) {
         if (url == null || url.isBlank()) return null;
+        String trimmed = url.trim();
         String base = publicBase();
-        if (url.startsWith(base + "/") && !url.contains("/cdn-cgi/image/")) {
-            String relPath = url.substring(base.length() + 1);
-            return base + "/cdn-cgi/image/width=600,format=jpeg,quality=82/" + relPath;
+        if (trimmed.startsWith(base + "/") && !trimmed.contains("/cdn-cgi/image/")) {
+            String relPath = trimmed.substring(base.length() + 1);
+            return base + "/cdn-cgi/image/width=440,format=jpeg,quality=80/" + relPath;
         }
-        if (url.contains("res.cloudinary.com/") && url.contains("/image/upload/") && !url.contains("/image/upload/f_jpg")) {
-            return url.replace("/image/upload/", "/image/upload/f_jpg,q_auto,w_600/");
+        // R2 public dev URLs (e.g. https://pub-xxxx.r2.dev/products/...) share the same bucket as img.mimarca.pe
+        if (trimmed.matches("^https?://pub-[a-zA-Z0-9]+\\.r2\\.dev/.+")) {
+            int pathIdx = trimmed.indexOf(".r2.dev/");
+            if (pathIdx > 0) {
+                String relPath = trimmed.substring(pathIdx + ".r2.dev/".length());
+                return base + "/cdn-cgi/image/width=440,format=jpeg,quality=80/" + relPath;
+            }
+        }
+        if (trimmed.contains("res.cloudinary.com/") && trimmed.contains("/image/upload/") && !trimmed.contains("/image/upload/f_jpg")) {
+            return trimmed.replace("/image/upload/", "/image/upload/f_jpg,q_auto,w_440/");
         }
         return null;
     }
@@ -2100,6 +2118,7 @@ public class ManagerCatalogPdfService {
     private String productFingerprint(Map<String, Object> p) {
         try {
             Map<String, Object> canonical = new TreeMap<>();
+            canonical.put("render_version", "v4-webp-cf-jpeg");
             canonical.put("name", asString(p.get("name")).trim());
             canonical.put("category_name", asString(p.get("category_name")));
             canonical.put("brand_name", asString(p.get("brand_name")));
