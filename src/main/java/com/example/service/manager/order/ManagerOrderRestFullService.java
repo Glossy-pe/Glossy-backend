@@ -116,6 +116,7 @@ public class ManagerOrderRestFullService {
                     o.description,
                     o.order_status_id,
                     o.created_at,
+                    o.scheduled_send_at,
                     os.code AS status_code,
                     os.description AS status_description,
                     os.hex_color AS status_hex_color,
@@ -201,6 +202,7 @@ public class ManagerOrderRestFullService {
                             .orderStatusId(statusId)
                             .orderStatus(status)
                             .createdAt(row.get("created_at", LocalDateTime.class))
+                            .scheduledSendAt(row.get("scheduled_send_at", LocalDateTime.class))
                             .total(totalAmount != null ? totalAmount : BigDecimal.ZERO)
                             .totalQuantity(totalQty != null ? totalQty.intValue() : 0)
                             .packedQuantity(packedQty != null ? packedQty.intValue() : 0)

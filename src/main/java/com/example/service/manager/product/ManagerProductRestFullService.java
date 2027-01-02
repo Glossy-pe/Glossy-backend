@@ -64,16 +64,59 @@ public class ManagerProductRestFullService {
     private DatabaseClient databaseClient;
 
     public Mono<PageResponse<ManagerProductSummaryResponse>> getProductSummaries(
-            int page, int size, Long categoryId, String query, String sort, Boolean missingBoxConfig, String templateFilter) {
+            int page, int size, Long categoryId, String query, String sort, Boolean missingBoxConfig, String templateFilter,
+            List<Long> brandIds, BigDecimal minPrice, BigDecimal maxPrice, List<Long> facetIds, Boolean active) {
         int safePage = Math.max(page, 0);
         int safeSize = Math.min(Math.max(size, 1), 60);
         long offset = (long) safePage * safeSize;
         String trimmedQuery = query != null ? query.trim() : "";
         boolean hasQuery = !trimmedQuery.isEmpty();
+        List<Long> safeBrandIds = brandIds != null
+                ? brandIds.stream().filter(id -> id != null && id > 0).distinct().toList()
+                : List.of();
+        List<Long> safeFacetIds = facetIds != null
+                ? facetIds.stream().filter(id -> id != null && id > 0).distinct().toList()
+                : List.of();
 
         StringBuilder where = new StringBuilder(" WHERE COALESCE(p.deleted, false) = false ");
         if (categoryId != null) {
             where.append(" AND p.category_id = :categoryId ");
+        }
+        if (active != null) {
+            where.append(" AND COALESCE(p.active, false) = :active ");
+        }
+        if (!safeBrandIds.isEmpty()) {
+            where.append(" AND p.brand_id IN (:brandIds) ");
+        }
+        if (minPrice != null) {
+            where.append("""
+                     AND EXISTS (
+                         SELECT 1 FROM product_variant pv_min
+                         WHERE pv_min.product_id = p.id
+                           AND COALESCE(pv_min.deleted, false) = false
+                           AND pv_min.price >= :minPrice
+                     )
+                    """);
+        }
+        if (maxPrice != null) {
+            where.append("""
+                     AND EXISTS (
+                         SELECT 1 FROM product_variant pv_max
+                         WHERE pv_max.product_id = p.id
+                           AND COALESCE(pv_max.deleted, false) = false
+                           AND pv_max.price <= :maxPrice
+                     )
+                    """);
+        }
+        if (!safeFacetIds.isEmpty()) {
+            where.append("""
+                     AND (
+                         SELECT COUNT(DISTINCT pfv.facet_value_id)
+                         FROM product_facet_value pfv
+                         WHERE pfv.product_id = p.id
+                           AND pfv.facet_value_id IN (:facetIds)
+                     ) = :facetCount
+                    """);
         }
         if (Boolean.TRUE.equals(missingBoxConfig)) {
             where.append("""
@@ -96,6 +139,11 @@ public class ManagerProductRestFullService {
                          LOWER(COALESCE(p.name, '')) LIKE :qPattern
                          OR LOWER(COALESCE(p.label, '')) LIKE :qPattern
                          OR CAST(p.id AS TEXT) = :qExact
+                         OR EXISTS (
+                             SELECT 1 FROM brand b2
+                             WHERE b2.id = p.brand_id
+                               AND LOWER(COALESCE(b2.name, '')) LIKE :qPattern
+                         )
                          OR EXISTS (
                              SELECT 1 FROM product_variant pv2
                              WHERE pv2.product_id = p.id
@@ -158,6 +206,26 @@ public class ManagerProductRestFullService {
         if (categoryId != null) {
             countSpec = countSpec.bind("categoryId", categoryId);
             dataSpec = dataSpec.bind("categoryId", categoryId);
+        }
+        if (active != null) {
+            countSpec = countSpec.bind("active", active);
+            dataSpec = dataSpec.bind("active", active);
+        }
+        if (!safeBrandIds.isEmpty()) {
+            countSpec = countSpec.bind("brandIds", safeBrandIds);
+            dataSpec = dataSpec.bind("brandIds", safeBrandIds);
+        }
+        if (minPrice != null) {
+            countSpec = countSpec.bind("minPrice", minPrice);
+            dataSpec = dataSpec.bind("minPrice", minPrice);
+        }
+        if (maxPrice != null) {
+            countSpec = countSpec.bind("maxPrice", maxPrice);
+            dataSpec = dataSpec.bind("maxPrice", maxPrice);
+        }
+        if (!safeFacetIds.isEmpty()) {
+            countSpec = countSpec.bind("facetIds", safeFacetIds).bind("facetCount", safeFacetIds.size());
+            dataSpec = dataSpec.bind("facetIds", safeFacetIds).bind("facetCount", safeFacetIds.size());
         }
         if (hasQuery) {
             String pattern = "%" + trimmedQuery.toLowerCase() + "%";
@@ -278,7 +346,7 @@ public class ManagerProductRestFullService {
                 .flatMapSequential(this::enrichProductFull);
     }
 
-    public Mono<List<ManagerProductPickerResponse>> searchProductsForPicker(String query, Long brandId, int limit) {
+    public Mono<List<ManagerProductPickerResponse>> searchProductsForPicker(String query, Long brandId, Long categoryId, int limit) {
         String q = query != null ? query.trim() : "";
         boolean hasQuery = !q.isEmpty();
         int safeLimit = Math.min(Math.max(limit, 1), hasQuery ? 25 : 12);
@@ -286,6 +354,9 @@ public class ManagerProductRestFullService {
         String brandFilter = (brandId == null)
                 ? ""
                 : (brandId == 0L ? " AND p.brand_id IS NULL " : " AND p.brand_id = :brandId ");
+        String categoryFilter = (categoryId == null)
+                ? ""
+                : " AND p.category_id = :categoryId ";
 
         String productsSql;
         if (hasQuery) {
@@ -304,7 +375,7 @@ public class ManagerProductRestFullService {
                     FROM product p
                     LEFT JOIN brand b ON b.id = p.brand_id
                     WHERE COALESCE(p.deleted, false) = false
-                    """ + brandFilter + """
+                    """ + brandFilter + categoryFilter + """
                       AND (
                           LOWER(COALESCE(p.name, '')) LIKE :qPattern
                           OR EXISTS (
@@ -339,7 +410,7 @@ public class ManagerProductRestFullService {
                         GROUP BY pv.product_id
                     ) recent ON recent.product_id = p.id
                     WHERE COALESCE(p.deleted, false) = false
-                    """ + brandFilter + """
+                    """ + brandFilter + categoryFilter + """
                     ORDER BY recent.last_order_item_id DESC NULLS LAST, p.id DESC
                     LIMIT :limit
                     """;
@@ -349,6 +420,9 @@ public class ManagerProductRestFullService {
                 .bind("limit", safeLimit);
         if (brandId != null && brandId != 0L) {
             spec = spec.bind("brandId", brandId);
+        }
+        if (categoryId != null) {
+            spec = spec.bind("categoryId", categoryId);
         }
         if (hasQuery) {
             spec = spec.bind("qPattern", "%" + q.toLowerCase() + "%");

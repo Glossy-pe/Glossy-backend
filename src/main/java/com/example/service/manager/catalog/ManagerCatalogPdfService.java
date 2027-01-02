@@ -123,12 +123,27 @@ public class ManagerCatalogPdfService {
                     COALESCE(c.name, 'Otros') AS category_name,
                     c.image AS category_image,
                     TRIM(COALESCE(b.name, '')) AS brand_name,
-                    (
-                        SELECT pi.url
-                        FROM product_image pi
-                        WHERE pi.product_id = p.id
-                        ORDER BY COALESCE(pi.main_image, false) DESC, COALESCE(pi.position, 999) ASC, pi.id ASC
-                        LIMIT 1
+                    COALESCE(
+                        (
+                            SELECT pi.url
+                            FROM product_image pi
+                            WHERE pi.product_id = p.id
+                              AND COALESCE(pi.resource_type, 'image') = 'image'
+                            ORDER BY COALESCE(pi.main_image, false) DESC, COALESCE(pi.position, 999) ASC, pi.id ASC
+                            LIMIT 1
+                        ),
+                        (
+                            SELECT pvi.url
+                            FROM product_variant pv2
+                            JOIN product_variant_image pvi ON pvi.product_variant_id = pv2.id
+                            WHERE pv2.product_id = p.id
+                              AND COALESCE(pv2.deleted, false) = false
+                              AND pv2.active = true
+                              AND COALESCE(pvi.deleted, false) = false
+                              AND COALESCE(pvi.resource_type, 'image') = 'image'
+                            ORDER BY COALESCE(pv2.position, 999) ASC, pv2.id ASC, COALESCE(pvi.main_image, false) DESC, COALESCE(pvi.position, 999) ASC, pvi.id ASC
+                            LIMIT 1
+                        )
                     ) AS main_image_url,
                     (
                         SELECT COALESCE(json_agg(DISTINCT lbl ORDER BY lbl), '[]'::json)
@@ -607,7 +622,7 @@ public class ManagerCatalogPdfService {
         Map<String, Object> norm = normalizeIntroMeta(prefix, rawMeta);
         String h1 = asString(asMap(norm.get("page1")).get("hash"));
         String h2 = asString(asMap(norm.get("page2")).get("hash"));
-        return "v2-brand-covers|" + h1 + "|" + h2;
+        return "v3-img-fix|" + h1 + "|" + h2;
     }
 
     private void deleteKeyFromR2(String key) {
@@ -849,6 +864,7 @@ public class ManagerCatalogPdfService {
 
         // Render and cache mini-PDFs ONLY for changed/new products
         Set<String> newlyCachedProductIds = ConcurrentHashMap.newKeySet();
+        Set<String> incompleteImageProductIds = ConcurrentHashMap.newKeySet();
         if (!productsToRender.isEmpty()) {
             int totalToRender = productsToRender.size();
             for (int i = 0; i < totalToRender; i++) {
@@ -860,8 +876,13 @@ public class ManagerCatalogPdfService {
                 byte[] prodPdf = renderProductPdf(catName, p);
                 checkCancelled(job);
                 productPdfMap.put(pid, prodPdf);
-                uploadBytesToR2(prefix + "/products/" + pid + ".pdf", prodPdf, "application/pdf");
-                newlyCachedProductIds.add(pid);
+                if (hasAllExpectedImagesCached(p)) {
+                    uploadBytesToR2(prefix + "/products/" + pid + ".pdf", prodPdf, "application/pdf");
+                    newlyCachedProductIds.add(pid);
+                } else {
+                    incompleteImageProductIds.add(pid);
+                    log.warn("Producto {} ({}) renderizado con imágenes faltantes; no se marcará como cacheado en R2.", pid, asString(p.get("name")));
+                }
             }
         }
         int renderedProductsCount = productsToRender.size();
@@ -966,9 +987,10 @@ public class ManagerCatalogPdfService {
             Map<String, Object> prevP = asMap(prevProds.get(pid));
             if (targetSlugs.contains(catSlug)) {
                 String fp = productFingerprint(p);
-                boolean isCached = newlyCachedProductIds.contains(pid)
+                boolean isCached = !incompleteImageProductIds.contains(pid)
+                        && (newlyCachedProductIds.contains(pid)
                         || productPdfMap.containsKey(pid)
-                        || (fp.equals(prevP.get("fingerprint")) && Boolean.TRUE.equals(prevP.get("pdf_cached")));
+                        || (fp.equals(prevP.get("fingerprint")) && Boolean.TRUE.equals(prevP.get("pdf_cached"))));
                 Map<String, Object> ps = new LinkedHashMap<>();
                 ps.put("name", p.get("name"));
                 ps.put("category_name", p.get("category_name"));
@@ -1407,6 +1429,15 @@ public class ManagerCatalogPdfService {
         List<String> labels = asStringList(product.get("labels"));
         String priceStr = formatPrice(asList(product.get("variants")));
         byte[] mainImgBytes = jpegCache.get(asString(product.get("main_image_url")));
+        if (mainImgBytes == null || mainImgBytes.length == 0) {
+            for (Map<String, Object> v : asList(product.get("variants"))) {
+                byte[] candidate = jpegCache.get(asString(v.get("image_url")));
+                if (candidate != null && candidate.length > 0) {
+                    mainImgBytes = candidate;
+                    break;
+                }
+            }
+        }
 
         float headerBottomY;
         if (partNum == 1) {
@@ -1642,54 +1673,109 @@ public class ManagerCatalogPdfService {
         }
     }
 
-    private byte[] downloadAndCompressToJpeg(String url) {
-        try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                    .timeout(Duration.ofSeconds(8))
-                    .header("User-Agent", "GlossyCatalogBot/1.0")
-                    .GET()
-                    .build();
-            HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
-            if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null || resp.body().length == 0) {
-                return null;
-            }
-            BufferedImage src = ImageIO.read(new ByteArrayInputStream(resp.body()));
-            if (src == null) return null;
-
-            int maxSide = 440;
-            int w = src.getWidth();
-            int h = src.getHeight();
-            double scale = Math.min(1.0, (double) maxSide / Math.max(w, h));
-            int nw = Math.max(1, (int) Math.round(w * scale));
-            int nh = Math.max(1, (int) Math.round(h * scale));
-
-            BufferedImage rgb = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
-            Graphics2D g = rgb.createGraphics();
-            g.setColor(Color.WHITE);
-            g.fillRect(0, 0, nw, nh);
-            g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-            g.drawImage(src, 0, 0, nw, nh, null);
-            g.dispose();
-
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
-            if (!writers.hasNext()) return null;
-            ImageWriter writer = writers.next();
-            try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(out)) {
-                writer.setOutput(ios);
-                ImageWriteParam param = writer.getDefaultWriteParam();
-                if (param.canWriteCompressed()) {
-                    param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-                    param.setCompressionQuality(0.78f);
-                }
-                writer.write(null, new IIOImage(rgb, null, null), param);
-            } finally {
-                writer.dispose();
-            }
-            return out.toByteArray();
-        } catch (Exception e) {
-            return null;
+    private boolean hasAllExpectedImagesCached(Map<String, Object> product) {
+        String mainUrl = asString(product.get("main_image_url"));
+        if (!mainUrl.isEmpty() && !jpegCache.containsKey(mainUrl)) {
+            return false;
         }
+        for (Map<String, Object> v : asList(product.get("variants"))) {
+            String vUrl = asString(v.get("image_url"));
+            if (!vUrl.isEmpty() && !jpegCache.containsKey(vUrl)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private byte[] downloadAndCompressToJpeg(String url) {
+        byte[] direct = fetchAndConvertToJpeg(url);
+        if (direct != null) return direct;
+
+        // Fallback via Cloudflare Image Resizing or Cloudinary JPEG transcoding (handles AVIF/HEIC/tricky WebP/CMYK)
+        String fallbackUrl = buildJpegFallbackUrl(url);
+        if (fallbackUrl != null && !fallbackUrl.equals(url)) {
+            byte[] transcoded = fetchAndConvertToJpeg(fallbackUrl);
+            if (transcoded != null) return transcoded;
+        }
+        log.warn("No se pudo descargar/decodificar imagen para catálogo PDF: {}", url);
+        return null;
+    }
+
+    private String buildJpegFallbackUrl(String url) {
+        if (url == null || url.isBlank()) return null;
+        String base = publicBase();
+        if (url.startsWith(base + "/") && !url.contains("/cdn-cgi/image/")) {
+            String relPath = url.substring(base.length() + 1);
+            return base + "/cdn-cgi/image/width=600,format=jpeg,quality=82/" + relPath;
+        }
+        if (url.contains("res.cloudinary.com/") && url.contains("/image/upload/") && !url.contains("/image/upload/f_jpg")) {
+            return url.replace("/image/upload/", "/image/upload/f_jpg,q_auto,w_600/");
+        }
+        return null;
+    }
+
+    private byte[] fetchAndConvertToJpeg(String url) {
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                URI uri = URI.create(url.trim().replace(" ", "%20"));
+                HttpRequest req = HttpRequest.newBuilder(uri)
+                        .timeout(Duration.ofSeconds(12))
+                        .header("User-Agent", "GlossyCatalogBot/1.0")
+                        .header("Accept", "image/jpeg,image/png,image/webp,image/*;q=0.8")
+                        .GET()
+                        .build();
+                HttpResponse<byte[]> resp = httpClient.send(req, HttpResponse.BodyHandlers.ofByteArray());
+                if (resp.statusCode() < 200 || resp.statusCode() >= 300 || resp.body() == null || resp.body().length == 0) {
+                    if (attempt == 1) {
+                        Thread.sleep(300L);
+                        continue;
+                    }
+                    return null;
+                }
+                BufferedImage src = ImageIO.read(new ByteArrayInputStream(resp.body()));
+                if (src == null) return null;
+
+                int maxSide = 440;
+                int w = src.getWidth();
+                int h = src.getHeight();
+                double scale = Math.min(1.0, (double) maxSide / Math.max(w, h));
+                int nw = Math.max(1, (int) Math.round(w * scale));
+                int nh = Math.max(1, (int) Math.round(h * scale));
+
+                BufferedImage rgb = new BufferedImage(nw, nh, BufferedImage.TYPE_INT_RGB);
+                Graphics2D g = rgb.createGraphics();
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, nw, nh);
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                g.drawImage(src, 0, 0, nw, nh, null);
+                g.dispose();
+
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpeg");
+                if (!writers.hasNext()) return null;
+                ImageWriter writer = writers.next();
+                try (MemoryCacheImageOutputStream ios = new MemoryCacheImageOutputStream(out)) {
+                    writer.setOutput(ios);
+                    ImageWriteParam param = writer.getDefaultWriteParam();
+                    if (param.canWriteCompressed()) {
+                        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                        param.setCompressionQuality(0.78f);
+                    }
+                    writer.write(null, new IIOImage(rgb, null, null), param);
+                } finally {
+                    writer.dispose();
+                }
+                return out.toByteArray();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (Exception e) {
+                if (attempt == 1) {
+                    try { Thread.sleep(300L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); return null; }
+                }
+            }
+        }
+        return null;
     }
 
     private byte[] readClasspathBytes(String path) {

@@ -27,6 +27,7 @@ public class ManagerOrderSummaryResponse {
     private Long orderStatusId;
     private ManagerOrderStatusResponse orderStatus;
     private LocalDateTime createdAt;
+    private LocalDateTime scheduledSendAt;
     private BigDecimal total;
     private Integer totalQuantity;
     private Integer packedQuantity;
