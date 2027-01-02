@@ -249,10 +249,10 @@ public class GuestProductRestFullService {
                   AND COALESCE(p.deleted, false) = false
                 """ + categoryWhere + """
                 ORDER BY (
-                    ((ABS(HASHTEXT(CONCAT(p.id, '-', :daySeed))) % 1000)::double precision / 1000.0) * 0.70
-                    + LN(1 + COALESCE(sales.order_count, 0)) * 0.18
-                    + CASE WHEN st.in_stock_variants >= 3 THEN 0.12 ELSE 0.04 END
-                    + CASE WHEN st.has_discount THEN 0.18 ELSE 0.0 END
+                    ((('x' || SUBSTRING(MD5(CONCAT(:daySeed, ':glossy:', p.id)), 1, 8))::bit(32)::bigint & 2147483647)::double precision / 2147483647.0) * 0.85
+                    + LEAST(LN(1 + COALESCE(sales.order_count, 0)) * 0.03, 0.08)
+                    + CASE WHEN st.in_stock_variants >= 3 THEN 0.03 ELSE 0.0 END
+                    + CASE WHEN st.has_discount THEN 0.06 ELSE 0.0 END
                 ) DESC, p.id DESC
                 LIMIT :limit OFFSET :offset
                 """;
@@ -278,14 +278,20 @@ public class GuestProductRestFullService {
     }
 
     private double recommendedScore(GuestProductResponseFull product, String daySeed) {
-        long hash = Math.abs((product.getId() + "-" + daySeed).hashCode());
-        double randomFactor = (hash % 1000) / 1000.0;
+        long z = ((long) (daySeed + ":glossy:" + product.getId()).hashCode() << 32)
+                ^ (product.getId() != null ? product.getId() * 0x9E3779B97F4A7C15L : 0L);
+        // SplitMix64 avalanche so consecutive dates produce completely distinct daily permutations
+        z = (z ^ (z >>> 30)) * 0xBF58476D1CE4E5B9L;
+        z = (z ^ (z >>> 27)) * 0x94D049BB133111EBL;
+        z = z ^ (z >>> 31);
+        double dailyRandom = ((z >>> 11) * 0x1.0p-53);
+
         long inStockVariants = product.getVariants() == null ? 0 : product.getVariants().stream()
                 .filter(v -> v.getStock() > 0)
                 .count();
         boolean hasDiscount = product.getVariants() != null && product.getVariants().stream()
                 .anyMatch(v -> v.getDiscountPercent() != null && v.getDiscountPercent().compareTo(java.math.BigDecimal.ZERO) > 0);
-        return randomFactor * 0.72 + (inStockVariants >= 3 ? 0.14 : 0.04) + (hasDiscount ? 0.18 : 0.0);
+        return dailyRandom * 0.85 + (inStockVariants >= 3 ? 0.04 : 0.0) + (hasDiscount ? 0.08 : 0.0);
     }
 
     public Mono<GuestProductResponseFull> getById(Long productId) {

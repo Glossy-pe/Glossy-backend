@@ -18,6 +18,7 @@ import com.example.dto.manager.response.product.ManagerProductPickerResponse;
 import com.example.dto.manager.response.product.ManagerProductResponse;
 import com.example.dto.manager.response.product.ManagerProductResponseFull;
 import com.example.dto.manager.response.product.ManagerProductSummaryResponse;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
 import com.example.service.manager.product.ManagerProductRestFullService;
@@ -63,8 +64,15 @@ public class ManagerProductController {
             @RequestParam(required = false) String q,
             @RequestParam(required = false) String sort,
             @RequestParam(required = false) Boolean missingBoxConfig,
-            @RequestParam(required = false) String templateFilter) {
-        return managerProductRestFullService.getProductSummaries(page, size, categoryId, q, sort, missingBoxConfig, templateFilter);
+            @RequestParam(required = false) String templateFilter,
+            @RequestParam(required = false) List<Long> brandIds,
+            @RequestParam(required = false) BigDecimal minPrice,
+            @RequestParam(required = false) BigDecimal maxPrice,
+            @RequestParam(required = false) List<Long> facetIds,
+            @RequestParam(required = false) Boolean active) {
+        return managerProductRestFullService.getProductSummaries(
+                page, size, categoryId, q, sort, missingBoxConfig, templateFilter,
+                brandIds, minPrice, maxPrice, facetIds, active);
     }
 
     @GetMapping("/{id}")
@@ -126,8 +134,9 @@ public class ManagerProductController {
     public Mono<List<ManagerProductPickerResponse>> searchForPicker(
             @RequestParam(required = false) String q,
             @RequestParam(required = false) Long brandId,
+            @RequestParam(required = false) Long categoryId,
             @RequestParam(defaultValue = "8") int limit) {
-        return managerProductRestFullService.searchProductsForPicker(q, brandId, limit);
+        return managerProductRestFullService.searchProductsForPicker(q, brandId, categoryId, limit);
     }
 
     @GetMapping("/variants/batch")
